@@ -8,12 +8,14 @@ import { type ContextCategoryItem, toFiniteNumber, toNonNegNum, toPosInt } from 
 const DSH_SESSIONS_DIR = join(process.env.DSH_HOME?.trim() || join(homedir(), '.dsh'), 'sessions')
 const ORCA_BOTS_DIR = join(homedir(), '.orca', 'bots')
 const ZSTD_BIN =
-  process.env.ZSTD_BIN ||
-  (existsSync('/opt/homebrew/bin/zstd')
-    ? '/opt/homebrew/bin/zstd'
-    : existsSync('/usr/local/bin/zstd')
-      ? '/usr/local/bin/zstd'
-      : 'zstd')
+  process.env.ZSTD_BIN?.trim() ||
+  (process.platform === 'win32'
+    ? 'zstd'
+    : existsSync('/opt/homebrew/bin/zstd')
+      ? '/opt/homebrew/bin/zstd'
+      : existsSync('/usr/local/bin/zstd')
+        ? '/usr/local/bin/zstd'
+        : 'zstd')
 const ZSTD_MAGIC = Buffer.from([0x28, 0xb5, 0x2f, 0xfd])
 const LOCAL_PROVIDERS = new Set([
   'omlx',
@@ -267,14 +269,18 @@ export function listDshSessionCandidates(
 
 function runZstdCli(input: Buffer): Promise<{ code: number | null; stdout: Buffer; stderr: string }> {
   return new Promise((resolve, reject) => {
-    const proc = spawn(ZSTD_BIN, ['-dc'], { stdio: ['pipe', 'pipe', 'pipe'] })
+    const proc = spawn(ZSTD_BIN, ['-dc'], {
+      stdio: ['pipe', 'pipe', 'pipe'],
+      windowsHide: true
+    })
     const outChunks: Buffer[] = []
     const errChunks: Buffer[] = []
     let settled = false
     const timer = setTimeout(() => {
       if (settled) return
       settled = true
-      proc.kill('SIGKILL')
+      if (process.platform === 'win32') proc.kill()
+      else proc.kill('SIGKILL')
       reject(new Error('zstd -dc timed out after 5s'))
     }, 5000)
 
@@ -316,7 +322,16 @@ export async function decompressDshBuffer(buf: Buffer, isZstd: boolean): Promise
     try {
       return nativeZstd(buf).toString('utf8')
     } catch {
-      // Fall back to zstd CLI with frame-boundary trimming on partial trailing writes
+      let searchEnd = buf.length
+      for (let attempt = 0; attempt < 6; attempt++) {
+        const idx = buf.lastIndexOf(ZSTD_MAGIC, searchEnd - 1)
+        if (idx <= 0) break
+        try {
+          return nativeZstd(buf.subarray(0, idx)).toString('utf8')
+        } catch {
+          searchEnd = idx
+        }
+      }
     }
   }
 

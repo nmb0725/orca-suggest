@@ -86,6 +86,7 @@ export type PanelSnapshot = {
   handoffDraft: { id: number; text: string } | null
   sessions: WorkspaceSessionItem[]
   activeSessionId: string | null
+  modKey?: 'Cmd' | 'Ctrl'
 }
 
 export const DEFAULT_MODEL = 'qw38'
@@ -154,4 +155,141 @@ export function toPosInt(value: unknown): number | null {
   return typeof value === 'number' && Number.isFinite(value) && value > 0
     ? Math.round(value)
     : null
+}
+
+/**
+ * Strip control/bidi characters, normalize whitespace, and clamp by Unicode code points.
+ */
+export function sanitizeLine(raw: string, maxLen: number): string {
+  const clean = raw
+    .replace(/[\u0000-\u001F\u007F\u200B-\u200F\u202A-\u202E\u2066-\u2069]+/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim()
+  const chars = Array.from(clean)
+  return chars.length <= maxLen ? clean : `${chars.slice(0, Math.max(1, maxLen - 1)).join('')}…`
+}
+
+function collectSuggestions(items: unknown[]): string[] {
+  const cleaned: string[] = []
+  const seen = new Set<string>()
+  for (const item of items) {
+    if (typeof item !== 'string') continue
+    const line = sanitizeLine(item, 120)
+    if (line && !seen.has(line)) {
+      seen.add(line)
+      cleaned.push(line)
+      if (cleaned.length >= 3) break
+    }
+  }
+  return cleaned
+}
+
+function recoverTruncatedJsonArray(stripped: string): string[] {
+  const match = stripped.match(/^\s*(?:```(?:json)?\s*)?(?:\{\s*"suggestions"\s*:\s*\[|\[)/i)
+  if (!match) return []
+  const afterOpen = stripped.slice(match[0].length)
+  const items: unknown[] = []
+  const strRe = /"((?:[^"\\]|\\.)*)"/g
+  let m: RegExpExecArray | null
+  while ((m = strRe.exec(afterOpen)) !== null) {
+    try {
+      items.push(JSON.parse(`"${m[1]}"`))
+    } catch {
+      items.push(m[1])
+    }
+  }
+  return collectSuggestions(items)
+}
+
+function stripBalancedWrapper(line: string): string {
+  let out = line.trim()
+  for (let i = 0; i < 2; i++) {
+    if (
+      (out.startsWith('"') && out.endsWith('"')) ||
+      (out.startsWith("'") && out.endsWith("'")) ||
+      (out.startsWith('「') && out.endsWith('」')) ||
+      (out.startsWith('“') && out.endsWith('”'))
+    ) {
+      out = out.slice(1, -1).trim()
+    } else {
+      break
+    }
+  }
+  return out
+}
+
+/**
+ * Parse up to 3 prompt suggestions from JSON output, truncated JSON, or plain-text lines.
+ */
+export function parseSuggestionsFromContent(raw: string): string[] {
+  const stripped = raw
+    .replace(/<think>[\s\S]*?<\/think>/gi, '')
+    .replace(/<think>[\s\S]*$/gi, '')
+    .trim()
+  if (!stripped) return []
+
+  const candidates: string[] = []
+  const fenceMatch = stripped.match(/```(?:json)?\s*([\s\S]*?)```/i)
+  if (fenceMatch) candidates.push(fenceMatch[1].trim())
+  candidates.push(stripped)
+
+  const firstBrace = stripped.indexOf('{')
+  const lastBrace = stripped.lastIndexOf('}')
+  if (firstBrace >= 0 && lastBrace > firstBrace) {
+    candidates.push(stripped.slice(firstBrace, lastBrace + 1))
+  }
+
+  const firstBracket = stripped.indexOf('[')
+  const lastBracket = stripped.lastIndexOf(']')
+  if (firstBracket >= 0 && lastBracket > firstBracket) {
+    candidates.push(stripped.slice(firstBracket, lastBracket + 1))
+  }
+
+  for (const candidate of new Set(candidates)) {
+    if (!candidate) continue
+    try {
+      const parsed = JSON.parse(candidate) as unknown
+      const rawList = Array.isArray(parsed)
+        ? parsed
+        : parsed &&
+            typeof parsed === 'object' &&
+            Array.isArray((parsed as { suggestions?: unknown }).suggestions)
+          ? (parsed as { suggestions: unknown[] }).suggestions
+          : null
+      if (!rawList) continue
+      const cleaned = collectSuggestions(rawList)
+      if (cleaned.length > 0) return cleaned
+    } catch {
+      // try next candidate
+    }
+  }
+
+  const recovered = recoverTruncatedJsonArray(stripped)
+  if (recovered.length > 0) return recovered
+
+  const withoutFences = stripped.replace(/^\s*```.*$/gm, '')
+  const plainItems: string[] = []
+  const seen = new Set<string>()
+  for (const rawLine of withoutFences.split(/\r?\n/)) {
+    let line = rawLine.trim()
+    if (!line) continue
+    if (/^[{\[\]},:]+$/.test(line)) continue
+    if (/^"?suggestions"?\s*:?\s*\[?$/i.test(line)) continue
+    if (line.length <= 40 && /[:：]$/.test(line)) continue
+
+    line = line.replace(/^(?:[-*•·]|(?:\d{1,2}|[一二三])[.、)）:：]|[①②③④⑤])\s*/, '').trim()
+    line = line.replace(/,\s*$/, '').trim()
+    line = stripBalancedWrapper(line)
+
+    const clean = sanitizeLine(line, 120)
+    if (Array.from(clean).length < 2) continue
+    if (/^[\p{P}\p{S}\s]+$/u.test(clean)) continue
+    if (!seen.has(clean)) {
+      seen.add(clean)
+      plainItems.push(clean)
+      if (plainItems.length >= 3) break
+    }
+  }
+
+  return plainItems
 }

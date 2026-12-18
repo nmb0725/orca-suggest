@@ -5,6 +5,7 @@ import { join } from 'node:path'
 import { promisify } from 'node:util'
 import type { OrcaWorkerApi } from 'orca/worker'
 import { listDshSessionCandidates, parseDshSessionFile, resolveOrcaBotDir } from './dsh-context'
+import { resolveOrcaAppDataDir } from './orca-active-tab'
 import {
   type ContextCategoryItem,
   type ContextModelItem,
@@ -26,23 +27,19 @@ const POWERTOOLS_PARSER_PATH = join(
   'lib',
   'session-parser.mjs'
 )
-const ORCA_AGY_SESSIONS_DIR = join(
-  homedir(),
-  'Library',
-  'Application Support',
-  'orca',
-  'agy-sessions'
-)
+const ORCA_AGY_SESSIONS_DIR = join(resolveOrcaAppDataDir(), 'agy-sessions')
 const PANE_APP_ID_RE = /:([0-9a-fA-F-]{32,36})$/
 const MAX_PARSED_CACHE_ENTRIES = 64
 
 const NODE_BIN =
-  process.env.NODE_BIN ||
-  (existsSync('/opt/homebrew/bin/node')
-    ? '/opt/homebrew/bin/node'
-    : existsSync('/usr/local/bin/node')
-      ? '/usr/local/bin/node'
-      : 'node')
+  process.env.NODE_BIN?.trim() ||
+  (process.platform === 'win32'
+    ? 'node'
+    : existsSync('/opt/homebrew/bin/node')
+      ? '/opt/homebrew/bin/node'
+      : existsSync('/usr/local/bin/node')
+        ? '/usr/local/bin/node'
+        : 'node')
 
 const AGY_EXTRACT_SCRIPT = `
 import { pathToFileURL } from 'node:url';
@@ -132,10 +129,10 @@ function extractLocalWorktreePath(item?: AgentListItem): { path: string | null; 
   if (!item?.worktreeId) return { path: null, remote: false }
   const isLocal = item.hostId === 'local' || !item.hostId
   if (!isLocal) return { path: null, remote: true }
-  const sepIdx = item.worktreeId.indexOf('::/')
+  const sepIdx = item.worktreeId.indexOf('::')
   if (sepIdx >= 0) {
     const candidate = item.worktreeId.slice(sepIdx + 2)
-    if (candidate && existsSync(candidate)) {
+    if (candidate && /^(?:\/|\\\\|[A-Za-z]:[\\/])/.test(candidate) && existsSync(candidate)) {
       return { path: candidate, remote: false }
     }
   }
@@ -279,7 +276,7 @@ export async function readWorkspaceGitStatus(
       const { stdout } = await execFileAsync(
         'git',
         ['-C', loc.dirPath, 'status', '--porcelain=v1', '--branch'],
-        { timeout: 2500, maxBuffer: 512 * 1024 }
+        { timeout: 2500, maxBuffer: 512 * 1024, windowsHide: true }
       )
       isGit = true
       for (const line of stdout.split(/\r?\n/)) {
@@ -351,7 +348,7 @@ async function parseAgySessionWithNode(
       convId,
       appDataDir
     ],
-    { timeout: 6000, maxBuffer: 512 * 1024 }
+    { timeout: 6000, maxBuffer: 512 * 1024, cwd: homedir(), windowsHide: true }
   )
   return JSON.parse(stdout) as Record<string, unknown> | null
 }

@@ -1,7 +1,7 @@
 import { execFile, spawn } from 'node:child_process'
 import { existsSync, readFileSync } from 'node:fs'
 import { homedir } from 'node:os'
-import { join } from 'node:path'
+import { dirname, join } from 'node:path'
 import { setTimeout as delay } from 'node:timers/promises'
 import { promisify } from 'node:util'
 import type { JsonValue, OrcaWorkerApi, PluginEvents } from 'orca/worker'
@@ -30,6 +30,8 @@ import {
   type WorkspaceSessionItem,
   type WorkspaceStatus,
   createEmptySnapshot,
+  parseSuggestionsFromContent,
+  sanitizeLine,
   toNonNegInt
 } from './shared'
 
@@ -46,11 +48,51 @@ const CHAT_SESSION_RE = /^structured-agent-session-([^:]+)/
 const ANSI_RE = /\x1B\[[0-?]*[ -/]*[@-~]/g
 const COMPACT_AGENTS = new Set(['antigravity', 'claude', 'codex', 'gemini'])
 
-const ORCA_BIN =
-  process.env.ORCA_CLI_COMMAND ||
-  (existsSync('/Applications/Orca.app/Contents/Resources/bin/orca')
-    ? '/Applications/Orca.app/Contents/Resources/bin/orca'
-    : 'orca')
+const MOD_KEY: 'Cmd' | 'Ctrl' = process.platform === 'darwin' ? 'Cmd' : 'Ctrl'
+
+function resolveOrcaBin(): string {
+  const envBin = process.env.ORCA_CLI_COMMAND?.trim()
+  if (envBin) return envBin
+
+  const resourcesPath = (process as NodeJS.Process & { resourcesPath?: string }).resourcesPath
+  const execDir = dirname(process.execPath)
+
+  if (process.platform === 'win32') {
+    const candidates = [
+      resourcesPath ? join(resourcesPath, 'bin', 'orca.exe') : '',
+      join(execDir, 'resources', 'bin', 'orca.exe'),
+      join(process.cwd(), 'resources', 'bin', 'orca.exe'),
+      process.env.LOCALAPPDATA
+        ? join(process.env.LOCALAPPDATA, 'Programs', 'orca', 'resources', 'bin', 'orca.exe')
+        : '',
+      join(homedir(), 'AppData', 'Local', 'Programs', 'orca', 'resources', 'bin', 'orca.exe'),
+      process.env.ProgramFiles
+        ? join(process.env.ProgramFiles, 'Orca', 'resources', 'bin', 'orca.exe')
+        : ''
+    ]
+    return candidates.find((p) => p && existsSync(p)) ?? 'orca'
+  }
+
+  if (process.platform === 'darwin') {
+    const candidates = [
+      resourcesPath ? join(resourcesPath, 'bin', 'orca') : '',
+      join(execDir, '..', 'Resources', 'bin', 'orca'),
+      '/Applications/Orca.app/Contents/Resources/bin/orca',
+      join(homedir(), 'Applications', 'Orca.app', 'Contents', 'Resources', 'bin', 'orca')
+    ]
+    return candidates.find((p) => p && existsSync(p)) ?? 'orca'
+  }
+
+  const candidates = [
+    resourcesPath ? join(resourcesPath, 'bin', 'orca') : '',
+    join(execDir, 'resources', 'bin', 'orca'),
+    '/usr/local/bin/orca-ide',
+    '/usr/bin/orca-ide'
+  ]
+  return candidates.find((p) => p && existsSync(p)) ?? 'orca-ide'
+}
+
+const ORCA_BIN = resolveOrcaBin()
 
 type Target =
   | { kind: 'chat'; orcaSessionId: string }
@@ -112,7 +154,7 @@ let tabWatchInFlight = false
 const config: PluginConfig = {
   baseUrl: DEFAULT_BASE_URL,
   model: DEFAULT_MODEL,
-  apiKey: resolveApiKey(DEFAULT_BASE_URL, ''),
+  apiKey: resolveApiKey(''),
   quickPrompts: [...DEFAULT_QUICK_PROMPTS]
 }
 
@@ -147,15 +189,6 @@ function getWs(key: string): WorkspaceState {
     workspaces.set(key, ws)
   }
   return ws
-}
-
-function sanitizeLine(raw: string, maxLen: number): string {
-  const clean = raw
-    .replace(/[\u0000-\u001F\u007F\u200B-\u200F\u202A-\u202E\u2066-\u2069]+/g, ' ')
-    .replace(/\s+/g, ' ')
-    .trim()
-  const chars = Array.from(clean)
-  return chars.length <= maxLen ? clean : `${chars.slice(0, Math.max(1, maxLen - 1)).join('')}…`
 }
 
 function trimMiddle(text: string, headLen: number, tailLen: number): string {
@@ -254,7 +287,9 @@ function applySettings(raw: Record<string, JsonValue> | null | undefined): void 
 async function execOrcaJson<T>(args: string[], timeoutMs = 8000): Promise<T> {
   const { stdout } = await execFileAsync(ORCA_BIN, [...args, '--json'], {
     timeout: timeoutMs,
-    maxBuffer: 2 * 1024 * 1024
+    maxBuffer: 2 * 1024 * 1024,
+    cwd: homedir(),
+    windowsHide: true
   })
   return JSON.parse(stdout) as T
 }
@@ -276,16 +311,68 @@ async function listWorkspaceAgents(
   }
 }
 
-function copyToClipboard(text: string): Promise<void> {
+function spawnPipeText(cmd: string, args: string[], text: string): Promise<void> {
   return new Promise((resolve, reject) => {
-    const proc = spawn('pbcopy', [], { stdio: ['pipe', 'ignore', 'ignore'] })
+    const proc = spawn(cmd, args, {
+      stdio: ['pipe', 'ignore', 'ignore'],
+      windowsHide: true
+    })
     proc.on('error', reject)
     proc.on('close', (code) => {
       if (code === 0) resolve()
-      else reject(new Error(`pbcopy exited with ${code}`))
+      else reject(new Error(`${cmd} exited with ${code}`))
+    })
+    proc.stdin.on('error', () => {
+      // ignore EPIPE if child exits early
     })
     proc.stdin.end(text)
   })
+}
+
+async function copyToClipboard(text: string): Promise<void> {
+  if (process.platform === 'darwin') {
+    await spawnPipeText('pbcopy', [], text)
+    return
+  }
+
+  if (process.platform === 'win32') {
+    const systemRoot = process.env.SystemRoot || 'C:\\Windows'
+    const psDefault = join(systemRoot, 'System32', 'WindowsPowerShell', 'v1.0', 'powershell.exe')
+    const psBin = existsSync(psDefault) ? psDefault : 'powershell.exe'
+    try {
+      await spawnPipeText(
+        psBin,
+        [
+          '-NoProfile',
+          '-NonInteractive',
+          '-Sta',
+          '-Command',
+          '[Console]::InputEncoding = [System.Text.Encoding]::UTF8; Set-Clipboard -Value ([Console]::In.ReadToEnd())'
+        ],
+        text
+      )
+      return
+    } catch {
+      await spawnPipeText('clip', [], text)
+      return
+    }
+  }
+
+  const candidates: Array<[string, string[]]> = []
+  if (process.env.WAYLAND_DISPLAY) candidates.push(['wl-copy', []])
+  candidates.push(['xclip', ['-selection', 'clipboard']])
+  candidates.push(['xsel', ['--clipboard', '--input']])
+
+  let lastErr: unknown = new Error('No clipboard utility available')
+  for (const [cmd, args] of candidates) {
+    try {
+      await spawnPipeText(cmd, args, text)
+      return
+    } catch (err) {
+      lastErr = err
+    }
+  }
+  throw lastErr
 }
 
 function formatSessionChipLabel(agent?: string | null, title?: string | null): string {
@@ -395,10 +482,14 @@ async function pickActiveAgent(
 }
 
 function snapshotFor(key: string | null): PanelSnapshot {
-  if (!key) return createEmptySnapshot(config.model, config.quickPrompts)
+  if (!key) return { ...createEmptySnapshot(config.model, config.quickPrompts), modKey: MOD_KEY }
   const ws = workspaces.get(key)
   if (!ws) {
-    return { ...createEmptySnapshot(config.model, config.quickPrompts), workspaceKey: key }
+    return {
+      ...createEmptySnapshot(config.model, config.quickPrompts),
+      workspaceKey: key,
+      modKey: MOD_KEY
+    }
   }
   const status = ws.status ?? (ws.cache?.suggestions.length ? 'ready' : 'idle')
   return {
@@ -418,7 +509,8 @@ function snapshotFor(key: string | null): PanelSnapshot {
     quasiCompacting: ws.quasiCompacting,
     handoffDraft: ws.handoffDraft,
     sessions: ws.sessions,
-    activeSessionId: ws.activeSessionId
+    activeSessionId: ws.activeSessionId,
+    modKey: MOD_KEY
   }
 }
 
@@ -655,43 +747,6 @@ async function readConversationContext(
   return null
 }
 
-function parseSuggestionsFromContent(raw: string): string[] {
-  const stripped = raw.replace(/<think>[\s\S]*?<\/think>/gi, '').trim()
-  const candidates: string[] = []
-  const fenceMatch = stripped.match(/```(?:json)?\s*([\s\S]*?)```/i)
-  if (fenceMatch) candidates.push(fenceMatch[1].trim())
-  candidates.push(stripped)
-  const firstBrace = stripped.indexOf('{')
-  const lastBrace = stripped.lastIndexOf('}')
-  if (firstBrace >= 0 && lastBrace > firstBrace) {
-    candidates.push(stripped.slice(firstBrace, lastBrace + 1))
-  }
-
-  for (const candidate of new Set(candidates)) {
-    if (!candidate) continue
-    try {
-      const parsed = JSON.parse(candidate) as { suggestions?: unknown }
-      if (!Array.isArray(parsed?.suggestions)) continue
-      const cleaned: string[] = []
-      const seen = new Set<string>()
-      for (const item of parsed.suggestions) {
-        if (typeof item !== 'string') continue
-        const line = sanitizeLine(item, 120)
-        if (line && !seen.has(line)) {
-          seen.add(line)
-          cleaned.push(line)
-          if (cleaned.length >= 3) break
-        }
-      }
-      if (cleaned.length > 0) return cleaned
-    } catch {
-      // try next candidate
-    }
-  }
-
-  return []
-}
-
 async function fetchSuggestions(
   conversationText: string,
   signal: AbortSignal
@@ -846,7 +901,12 @@ async function runPrediction(
   } catch (err) {
     if (!ctrl.signal.aborted) {
       const msg = err instanceof Error ? err.message : String(err)
-      orca.log(`predict error: ${sanitizeLine(msg, 80)}`)
+      const stderr =
+        err && typeof err === 'object' && 'stderr' in err && typeof err.stderr === 'string'
+          ? err.stderr.trim()
+          : ''
+      const detail = stderr ? `${msg} (${stderr})` : msg
+      orca.log(`predict error: ${sanitizeLine(detail, 160)}`)
       ws.status = 'error'
       ws.notice = `预测失败: ${sanitizeLine(msg, 60)}`
       if (key === focusedWorkspaceId) broadcastState(orca)
@@ -930,7 +990,12 @@ async function execOrcaWait(requestId: string, timeoutSec = 180): Promise<OrcaWa
     const { stdout } = await execFileAsync(
       ORCA_BIN,
       ['agent', 'wait', requestId, '--timeout', String(timeoutSec), '--json'],
-      { timeout: (timeoutSec + 15) * 1000, maxBuffer: 2 * 1024 * 1024 }
+      {
+        timeout: (timeoutSec + 15) * 1000,
+        maxBuffer: 2 * 1024 * 1024,
+        cwd: homedir(),
+        windowsHide: true
+      }
     )
     return JSON.parse(stdout) as OrcaWaitResponse
   } catch (err) {
@@ -1497,7 +1562,7 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
     const rawText = readStringField(input, 'text')
     if (!rawText) return { ok: false, message: '内容为空' }
     await copyToClipboard(rawText)
-    return { ok: true, message: '已复制，可 Cmd+V 粘贴' }
+    return { ok: true, message: `已复制，可 ${MOD_KEY}+V 粘贴` }
   })
 
   orca.commands.register('suggest.apply', async () => {
@@ -1524,7 +1589,7 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
     if (!entry || entry.suggestions.length === 0) return '暂无预测建议'
     const text = entry.suggestions[entry.index % entry.suggestions.length]
     await copyToClipboard(text)
-    return '已复制，可 Cmd+V 粘贴修改'
+    return `已复制，可 ${MOD_KEY}+V 粘贴修改`
   })
 
   orca.commands.register('suggest.refresh', async () => {

@@ -6,9 +6,42 @@ import { promisify } from 'node:util'
 
 const execFileAsync = promisify(execFile)
 
-const ORCA_APP_DATA_DIR = join(homedir(), 'Library', 'Application Support', 'orca')
+/**
+ * Resolve Orca's user-data directory across macOS, Windows, and Linux.
+ */
+export function resolveOrcaAppDataDir(): string {
+  const override = process.env.ORCA_USER_DATA_DIR?.trim()
+  if (override) return override
+
+  if (process.platform === 'darwin') {
+    return join(homedir(), 'Library', 'Application Support', 'orca')
+  }
+
+  if (process.platform === 'win32') {
+    const roaming = join(
+      process.env.APPDATA?.trim() || join(homedir(), 'AppData', 'Roaming'),
+      'orca'
+    )
+    if (existsSync(roaming)) return roaming
+    const local = join(
+      process.env.LOCALAPPDATA?.trim() || join(homedir(), 'AppData', 'Local'),
+      'orca'
+    )
+    if (existsSync(local)) return local
+    return roaming
+  }
+
+  return join(process.env.XDG_CONFIG_HOME?.trim() || join(homedir(), '.config'), 'orca')
+}
+
+const ORCA_APP_DATA_DIR = resolveOrcaAppDataDir()
 const PROFILE_INDEX_PATH = join(ORCA_APP_DATA_DIR, 'orca-profile-index.json')
-const SQLITE3_BIN = existsSync('/usr/bin/sqlite3') ? '/usr/bin/sqlite3' : 'sqlite3'
+const SQLITE3_BIN =
+  process.platform === 'win32'
+    ? 'sqlite3'
+    : existsSync('/usr/bin/sqlite3')
+      ? '/usr/bin/sqlite3'
+      : 'sqlite3'
 const SESSION_TAB_ID_RE = /^structured-agent-session-([^:]+)$/
 
 const WORKSPACE_SESSION_SQL = [
@@ -89,6 +122,61 @@ export function resolveActiveProfileDir(): string | null {
   return existsSync(dir) ? dir : null
 }
 
+type SqliteRow = { part_key?: unknown; payload?: unknown }
+type SqliteDatabaseLike = {
+  exec(sql: string): void
+  prepare(sql: string): { all(): SqliteRow[] }
+  close(): void
+}
+type SqliteModuleLike = {
+  DatabaseSync?: new (path: string, options?: { readOnly?: boolean }) => SqliteDatabaseLike
+}
+
+let cachedSqliteModule: SqliteModuleLike | null | undefined
+
+async function loadNodeSqlite(): Promise<SqliteModuleLike | null> {
+  if (cachedSqliteModule !== undefined) return cachedSqliteModule
+  try {
+    const specifier = 'node:sqlite'
+    const mod = (await import(specifier)) as SqliteModuleLike
+    cachedSqliteModule = typeof mod?.DatabaseSync === 'function' ? mod : null
+  } catch {
+    cachedSqliteModule = null
+  }
+  return cachedSqliteModule
+}
+
+async function queryWorkspaceSessionRows(dbPath: string): Promise<SqliteRow[]> {
+  const sqlite = await loadNodeSqlite()
+  if (sqlite?.DatabaseSync) {
+    let db: SqliteDatabaseLike | null = null
+    try {
+      db = new sqlite.DatabaseSync(dbPath, { readOnly: true })
+      db.exec('PRAGMA busy_timeout = 500;')
+      const rows = db.prepare(WORKSPACE_SESSION_SQL).all()
+      if (Array.isArray(rows)) return rows
+    } catch {
+      // fall back to sqlite3 CLI
+    } finally {
+      if (db) {
+        try {
+          db.close()
+        } catch {
+          // ignore close errors
+        }
+      }
+    }
+  }
+
+  const { stdout } = await execFileAsync(
+    SQLITE3_BIN,
+    ['-readonly', '-json', '-cmd', '.timeout 500', dbPath, WORKSPACE_SESSION_SQL],
+    { timeout: 2500, maxBuffer: 4 * 1024 * 1024, windowsHide: true }
+  )
+  const parsed = stdout.trim() ? safeParseJson<unknown>(stdout) : []
+  return Array.isArray(parsed) ? (parsed as SqliteRow[]) : []
+}
+
 /**
  * Read active tab state per worktree from Orca's profile-state SQLite database (read-only).
  */
@@ -106,17 +194,9 @@ export async function readActiveTabSnapshot(force = false): Promise<ActiveTabSna
     return cachedSnapshot
   }
 
-  let rows: Array<{ part_key?: unknown; payload?: unknown }> = []
+  let rows: SqliteRow[] = []
   try {
-    const { stdout } = await execFileAsync(
-      SQLITE3_BIN,
-      ['-readonly', '-json', '-cmd', '.timeout 500', dbPath, WORKSPACE_SESSION_SQL],
-      { timeout: 2500, maxBuffer: 4 * 1024 * 1024 }
-    )
-    const parsed = stdout.trim() ? safeParseJson<unknown>(stdout) : []
-    if (Array.isArray(parsed)) {
-      rows = parsed as Array<{ part_key?: unknown; payload?: unknown }>
-    }
+    rows = await queryWorkspaceSessionRows(dbPath)
   } catch {
     return cachedSnapshot ?? empty
   }

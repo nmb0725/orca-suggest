@@ -689,6 +689,7 @@ function PredictionSection(props: {
   isBusy: boolean
 }): OrcaNode {
   const { s, pinnedSet, draftValue, noticeText, isBusy } = props
+  const modKey = s.modKey ?? 'Ctrl/Cmd'
   const statusTone =
     s.status === 'ready' ? 'accent' : s.status === 'error' ? 'warning' : 'neutral'
   const badgeLabel =
@@ -808,13 +809,13 @@ function PredictionSection(props: {
           labelHidden
           rows={2}
           value={draftValue}
-          placeholder="点卡片「编辑」可在这里改两字再发（Cmd+Enter 发送）"
+          placeholder={`点卡片「编辑」可在这里改两字再发（${modKey}+Enter 发送）`}
           onChange={(v) => set(draft, v)}
           onSubmit={(v) => void handleSend(v, true)}
         />
         <Row justify="between" align="center">
           <Text muted size="xs">
-            Cmd+Enter 发送 · 设置可换模型
+            {`${modKey}+Enter 发送 · 设置可换模型`}
           </Text>
           <Button
             size="xs"
