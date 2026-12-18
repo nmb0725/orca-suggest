@@ -1,0 +1,732 @@
+import { execFile } from 'node:child_process'
+import { existsSync, readdirSync, statSync } from 'node:fs'
+import { homedir } from 'node:os'
+import { join } from 'node:path'
+import { promisify } from 'node:util'
+import type { OrcaWorkerApi } from 'orca/worker'
+import { listDshSessionCandidates, parseDshSessionFile, resolveOrcaBotDir } from './dsh-context'
+import {
+  type ContextCategoryItem,
+  type ContextModelItem,
+  type ConversationContextUsage,
+  type WorkspaceGitStatus,
+  createEmptyContextUsage,
+  toFiniteNumber,
+  toNonNegInt
+} from './shared'
+
+const execFileAsync = promisify(execFile)
+
+const POWERTOOLS_PARSER_PATH = join(
+  homedir(),
+  '.gemini',
+  'config',
+  'plugins',
+  'agy-powertools',
+  'lib',
+  'session-parser.mjs'
+)
+const ORCA_AGY_SESSIONS_DIR = join(
+  homedir(),
+  'Library',
+  'Application Support',
+  'orca',
+  'agy-sessions'
+)
+const PANE_APP_ID_RE = /:([0-9a-fA-F-]{32,36})$/
+const MAX_PARSED_CACHE_ENTRIES = 64
+
+const NODE_BIN =
+  process.env.NODE_BIN ||
+  (existsSync('/opt/homebrew/bin/node')
+    ? '/opt/homebrew/bin/node'
+    : existsSync('/usr/local/bin/node')
+      ? '/usr/local/bin/node'
+      : 'node')
+
+const AGY_EXTRACT_SCRIPT = `
+import { pathToFileURL } from 'node:url';
+const [, parserFile, convId, appDataDir] = process.argv;
+const mod = await import(pathToFileURL(parserFile).href);
+const data = mod.parseSessionData(convId || '', { includeSessions: false, includeToolDetails: false, appDataDir });
+const cw = data?.contextWindow;
+const out = {
+  modelName: data?.modelName || '',
+  latestResponseModel: data?.latestResponseModel || '',
+  contextWindow: cw ? {
+    usedTokens: cw.usedTokens ?? 0,
+    maxTokens: cw.maxTokens ?? 0,
+    usedPercent: cw.usedPercent ?? null,
+    compactions: cw.compactions ?? 0,
+    models: Array.isArray(cw.models) ? cw.models.map(m => ({
+      shortName: m?.shortName || '',
+      fullName: m?.fullName || '',
+      usedTokens: m?.usedTokens ?? 0,
+      maxTokens: m?.maxTokens ?? 0,
+      usedPercent: m?.usedPercent ?? null
+    })) : [],
+    categories: Array.isArray(cw.categories) ? cw.categories.map(c => ({
+      key: c?.key || '',
+      label: c?.label || '',
+      tokens: c?.tokens ?? 0,
+      tone: c?.tone || ''
+    })) : []
+  } : null,
+  telemetry: data?.telemetry ? {
+    cacheHitPercent: data.telemetry.cacheHitPercent ?? null,
+    lastTtftMs: data.telemetry.lastTtftMs ?? null,
+    avgTtftMs: data.telemetry.avgTtftMs ?? null,
+    turnCount: data.telemetry.turnCount ?? 0,
+    toolCount: data.telemetry.toolCount ?? 0
+  } : null
+};
+process.stdout.write(JSON.stringify(out));
+`.trim()
+
+export type AgentListItem = {
+  orcaSessionId?: string | null
+  kind?: string
+  agent?: string
+  state?: string
+  paneKey?: string
+  title?: string
+  updatedAt?: number
+  worktreeId?: string
+  repo?: string
+  workspace?: string
+  hostId?: string
+}
+
+export type DshModelRef = {
+  provider: string
+  model: string
+}
+
+type ParsedCacheEntry = {
+  stamp: string
+  usage: ConversationContextUsage
+  dshModel?: DshModelRef
+}
+
+const parsedSessionCache = new Map<string, ParsedCacheEntry>()
+
+function getCachedSession(key: string, stamp: string): ParsedCacheEntry | undefined {
+  const hit = parsedSessionCache.get(key)
+  if (!hit || hit.stamp !== stamp) return undefined
+  parsedSessionCache.delete(key)
+  parsedSessionCache.set(key, hit)
+  return hit
+}
+
+function setCachedSession(key: string, entry: ParsedCacheEntry): void {
+  if (parsedSessionCache.has(key)) {
+    parsedSessionCache.delete(key)
+  } else if (parsedSessionCache.size >= MAX_PARSED_CACHE_ENTRIES) {
+    const oldest = parsedSessionCache.keys().next().value
+    if (oldest !== undefined) parsedSessionCache.delete(oldest)
+  }
+  parsedSessionCache.set(key, entry)
+}
+
+function extractLocalWorktreePath(item?: AgentListItem): { path: string | null; remote: boolean } {
+  if (!item?.worktreeId) return { path: null, remote: false }
+  const isLocal = item.hostId === 'local' || !item.hostId
+  if (!isLocal) return { path: null, remote: true }
+  const sepIdx = item.worktreeId.indexOf('::/')
+  if (sepIdx >= 0) {
+    const candidate = item.worktreeId.slice(sepIdx + 2)
+    if (candidate && existsSync(candidate)) {
+      return { path: candidate, remote: false }
+    }
+  }
+  return { path: null, remote: false }
+}
+
+/**
+ * Resolve local directory path, workspace display name, and remoteness for an Orca workspace.
+ */
+export async function resolveWorkspaceLocation(
+  orca: OrcaWorkerApi,
+  targetKey: string,
+  options?: {
+    picked?: AgentListItem
+    agents?: AgentListItem[]
+    cachedDir?: string | null
+    fallbackName?: string
+    fallbackBranch?: string
+    skipWorkspaceListOnCachedDir?: boolean
+  }
+): Promise<{ dirPath: string | null; workspaceName: string; remote: boolean }> {
+  const picked = options?.picked ?? options?.agents?.[0]
+  const branch = options?.fallbackBranch?.trim() || ''
+  let workspaceName = options?.fallbackName?.trim() || ''
+  const cachedDir = options?.cachedDir
+  const hasCachedDir = Boolean(cachedDir && existsSync(cachedDir))
+
+  if (hasCachedDir && options?.skipWorkspaceListOnCachedDir) {
+    return { dirPath: cachedDir!, workspaceName: workspaceName || '工作区', remote: false }
+  }
+
+  let dirPath: string | null = hasCachedDir ? cachedDir! : null
+  let remote = false
+
+  const wsList = await orca.host.call('workspace.list').catch(() => null)
+  const workspaces = wsList?.workspaces ?? []
+  const exact = workspaces.find((w) => w.id === targetKey)
+
+  if (exact) {
+    if (exact.project?.trim()) workspaceName = exact.project.trim()
+    else if (!workspaceName && exact.name?.trim()) workspaceName = exact.name.trim()
+    if (exact.hostId === 'local' || exact.hostId === null) {
+      if (!dirPath && exact.path && existsSync(exact.path)) dirPath = exact.path
+    } else {
+      dirPath = null
+      remote = true
+    }
+  } else {
+    const refAgent = picked ?? options?.agents?.[0]
+    if (refAgent) {
+      if (refAgent.repo?.trim() && (!workspaceName || workspaceName === branch)) {
+        workspaceName = refAgent.repo.trim()
+      }
+      const fromWorktree = extractLocalWorktreePath(refAgent)
+      if (fromWorktree.remote) {
+        remote = true
+        dirPath = null
+      } else if (!dirPath && fromWorktree.path) {
+        dirPath = fromWorktree.path
+      }
+    }
+
+    if (!dirPath && !remote) {
+      const matched =
+        (picked?.workspace ? workspaces.find((w) => w.name === picked.workspace) : undefined) ??
+        workspaces.find((w) => w.name === workspaceName && (!branch || w.branch === branch))
+      if (matched) {
+        if (matched.project?.trim()) workspaceName = matched.project.trim()
+        if (matched.hostId === 'local' || matched.hostId === null) {
+          if (matched.path && existsSync(matched.path)) dirPath = matched.path
+        } else {
+          remote = true
+        }
+      }
+    }
+  }
+
+  if (!dirPath && !remote) {
+    const botCandidate =
+      picked?.worktreeId?.startsWith('folder:') && picked.workspace
+        ? picked.workspace
+        : refAgentNameFallback(options?.agents)
+    if (botCandidate) {
+      const botDir = resolveOrcaBotDir(botCandidate)
+      if (botDir && existsSync(botDir)) dirPath = botDir
+    }
+  }
+
+  return {
+    dirPath,
+    workspaceName: workspaceName || '工作区',
+    remote
+  }
+}
+
+function refAgentNameFallback(agents?: AgentListItem[]): string | null {
+  if (!agents) return null
+  const folderAgent = agents.find((a) => a.worktreeId?.startsWith('folder:') && a.workspace)
+  return folderAgent?.workspace ?? null
+}
+
+/**
+ * Read Git status and branch telemetry for the workspace using already-fetched context/agents.
+ */
+export async function readWorkspaceGitStatus(
+  orca: OrcaWorkerApi,
+  targetKey: string,
+  ctx: {
+    branch?: string
+    displayName?: string
+    terminals?: { id: string; title?: string }[]
+  } | null,
+  options?: {
+    agents?: AgentListItem[]
+    picked?: AgentListItem
+    cachedDir?: string | null
+  }
+): Promise<{ status: WorkspaceGitStatus; dirPath: string | null; remote: boolean }> {
+  let branch = ctx?.branch?.trim() || ''
+  const terminalCount = Array.isArray(ctx?.terminals) ? ctx.terminals.length : 0
+
+  const loc = await resolveWorkspaceLocation(orca, targetKey, {
+    picked: options?.picked,
+    agents: options?.agents,
+    cachedDir: options?.cachedDir,
+    fallbackName: ctx?.displayName?.trim() || '',
+    fallbackBranch: branch
+  })
+
+  let isGit = false
+  let dirtyTotal = 0
+  let staged = 0
+  let modified = 0
+  let untracked = 0
+  let ahead = 0
+  let behind = 0
+  let unavailable = loc.remote || !loc.dirPath || !existsSync(loc.dirPath)
+
+  if (!unavailable && loc.dirPath) {
+    try {
+      const { stdout } = await execFileAsync(
+        'git',
+        ['-C', loc.dirPath, 'status', '--porcelain=v1', '--branch'],
+        { timeout: 2500, maxBuffer: 512 * 1024 }
+      )
+      isGit = true
+      for (const line of stdout.split(/\r?\n/)) {
+        if (!line) continue
+        if (line.startsWith('## ')) {
+          const aheadMatch = line.match(/ahead (\d+)/)
+          const behindMatch = line.match(/behind (\d+)/)
+          if (aheadMatch) ahead = Number(aheadMatch[1]) || 0
+          if (behindMatch) behind = Number(behindMatch[1]) || 0
+          const headSpec = line
+            .slice(3)
+            .replace(/^(?:No commits yet on |Initial commit on )/, '')
+            .split('...')[0]
+            .split(' [')[0]
+            .trim()
+          if (headSpec && !headSpec.startsWith('HEAD (')) branch = headSpec
+          continue
+        }
+        dirtyTotal++
+        if (line.startsWith('??')) {
+          untracked++
+        } else {
+          if (line[0] !== ' ') staged++
+          if (line[1] !== ' ') modified++
+        }
+      }
+    } catch (err) {
+      const errStderr =
+        err && typeof err === 'object' && 'stderr' in err && typeof err.stderr === 'string'
+          ? err.stderr
+          : ''
+      const errMsg = `${err instanceof Error ? err.message : String(err)} ${errStderr}`.toLowerCase()
+      isGit = false
+      unavailable = !errMsg.includes('not a git repository')
+    }
+  }
+
+  return {
+    dirPath: loc.dirPath,
+    remote: loc.remote,
+    status: {
+      workspaceName: loc.workspaceName,
+      branch,
+      isGit,
+      dirtyTotal,
+      staged,
+      modified,
+      untracked,
+      ahead,
+      behind,
+      terminalCount,
+      unavailable
+    }
+  }
+}
+
+async function parseAgySessionWithNode(
+  convId: string,
+  appDataDir: string
+): Promise<Record<string, unknown> | null> {
+  if (!existsSync(POWERTOOLS_PARSER_PATH)) return null
+  const { stdout } = await execFileAsync(
+    NODE_BIN,
+    [
+      '--input-type=module',
+      '-e',
+      AGY_EXTRACT_SCRIPT,
+      POWERTOOLS_PARSER_PATH,
+      convId,
+      appDataDir
+    ],
+    { timeout: 6000, maxBuffer: 512 * 1024 }
+  )
+  return JSON.parse(stdout) as Record<string, unknown> | null
+}
+
+function resolveAgyAppDataDir(paneKey: string): string | null {
+  const paneMatch = paneKey.match(PANE_APP_ID_RE)
+  const hex = paneMatch?.[1]?.replace(/-/g, '').toLowerCase()
+  if (!hex) return null
+  const exact = join(ORCA_AGY_SESSIONS_DIR, hex)
+  if (existsSync(exact)) return exact
+  if (hex.length !== 32 || !existsSync(ORCA_AGY_SESSIONS_DIR)) return null
+  try {
+    for (const entry of readdirSync(ORCA_AGY_SESSIONS_DIR)) {
+      const lower = entry.toLowerCase()
+      if (
+        lower.length === 32 &&
+        lower.slice(0, 12) === hex.slice(0, 12) &&
+        lower.slice(13, 16) === hex.slice(13, 16) &&
+        lower.slice(17) === hex.slice(17)
+      ) {
+        return join(ORCA_AGY_SESSIONS_DIR, entry)
+      }
+    }
+  } catch {
+    return null
+  }
+  return null
+}
+
+function findLatestAgyConversation(appDataDir: string): { convId: string; stamp: string } | null {
+  const convDir = join(appDataDir, 'conversations')
+  if (!existsSync(convDir)) return null
+  const VALID_SUFFIXES = ['.db-wal', '.db', '.pb', '.sqlite']
+  const byId = new Map<string, { maxMtimeMs: number; sumSize: number }>()
+
+  try {
+    for (const entry of readdirSync(convDir)) {
+      const suffix = VALID_SUFFIXES.find((s) => entry.endsWith(s))
+      if (!suffix) continue
+      const convId = entry.slice(0, entry.length - suffix.length)
+      if (!convId) continue
+      try {
+        const st = statSync(join(convDir, entry))
+        const prev = byId.get(convId)
+        if (!prev) {
+          byId.set(convId, { maxMtimeMs: st.mtimeMs, sumSize: st.size })
+        } else {
+          prev.maxMtimeMs = Math.max(prev.maxMtimeMs, st.mtimeMs)
+          prev.sumSize += st.size
+        }
+      } catch {
+        // ignore stat errors
+      }
+    }
+  } catch {
+    return null
+  }
+
+  let bestId = ''
+  let bestMtime = -1
+  let bestSize = 0
+  for (const [convId, info] of byId) {
+    if (info.maxMtimeMs > bestMtime) {
+      bestId = convId
+      bestMtime = info.maxMtimeMs
+      bestSize = info.sumSize
+    }
+  }
+  if (!bestId) return null
+  return {
+    convId: bestId,
+    stamp: `${bestId}:${Math.round(bestMtime)}:${bestSize}`
+  }
+}
+
+function formatCompactModelLabel(rawModel: string): string {
+  const trimmed = rawModel.replace(/\s+/g, ' ').trim()
+  if (!trimmed) return ''
+  const clean = trimmed.replace(/\s*\([^)]*\)\s*/g, ' ').replace(/\s+/g, ' ').trim() || trimmed
+  const geminiMatch = clean.match(/^gemini[\s-]+(\d+(?:\.\d+)?)[\s-]+([a-z0-9]+)/i)
+  if (geminiMatch) {
+    const compact = `G${geminiMatch[1]} ${geminiMatch[2]}`
+    return compact.length <= 16 ? compact : `${compact.slice(0, 15)}…`
+  }
+  return clean.length <= 16 ? clean : `${clean.slice(0, 15)}…`
+}
+
+function aggregateCategories(rawCats: unknown[], maxTokens: number): ContextCategoryItem[] {
+  const bucketOrder = ['对话消息', '工具与 MCP', '系统与规则', '技能与子代理', '其他', '剩余空间'] as const
+  const totals = new Map<string, number>()
+
+  for (const item of rawCats) {
+    if (!item || typeof item !== 'object') continue
+    const cat = item as { key?: unknown; label?: unknown; tokens?: unknown; tone?: unknown }
+    const tokens = toNonNegInt(cat.tokens) ?? 0
+    if (tokens <= 0) continue
+    const key = typeof cat.key === 'string' ? cat.key.toLowerCase() : ''
+    const label = typeof cat.label === 'string' ? cat.label.trim().toLowerCase() : ''
+
+    let bucket = '其他'
+    if (key === 'free' || cat.tone === 'free' || label === '剩余空间') {
+      bucket = '剩余空间'
+    } else if (
+      label.includes('chat message') ||
+      label === 'messages' ||
+      label.includes('输入上下文') ||
+      label === 'input'
+    ) {
+      bucket = '对话消息'
+    } else if (label.includes('tool')) {
+      bucket = '工具与 MCP'
+    } else if (label.includes('system') || label.includes('rule') || label === 'unspecified') {
+      bucket = '系统与规则'
+    } else if (label.includes('skill') || label.includes('subagent') || label.includes('plugin')) {
+      bucket = '技能与子代理'
+    }
+    totals.set(bucket, (totals.get(bucket) ?? 0) + tokens)
+  }
+
+  const out: ContextCategoryItem[] = []
+  for (const label of bucketOrder) {
+    const tokens = totals.get(label) ?? 0
+    if (tokens <= 0) continue
+    out.push({
+      label,
+      tokens,
+      percent: maxTokens > 0 ? Math.round((tokens / maxTokens) * 1000) / 10 : null
+    })
+  }
+  return out
+}
+
+/**
+ * Read conversation context occupancy for AGY, DSH, or Orca session fallback.
+ */
+export async function readConversationContextUsage(
+  orca: OrcaWorkerApi,
+  targetKey: string,
+  options: {
+    picked?: AgentListItem
+    detectedAgent: string | null
+    localDir?: string | null
+    force?: boolean
+    logError: (msg: string) => void
+  }
+): Promise<{ usage: ConversationContextUsage; dshModel?: DshModelRef }> {
+  const { picked, detectedAgent, force = false, logError } = options
+
+  if (picked?.agent === 'antigravity' && picked.paneKey) {
+    const appDataDir = resolveAgyAppDataDir(picked.paneKey)
+    if (appDataDir && existsSync(appDataDir)) {
+      const latest = findLatestAgyConversation(appDataDir)
+      if (latest) {
+        const cached = !force ? getCachedSession(appDataDir, latest.stamp) : undefined
+        if (cached) return { usage: cached.usage }
+
+        try {
+          const raw = (await parseAgySessionWithNode(latest.convId, appDataDir)) as {
+            modelName?: unknown
+            latestResponseModel?: unknown
+            contextWindow?: {
+              usedTokens?: unknown
+              maxTokens?: unknown
+              usedPercent?: unknown
+              categories?: unknown
+              models?: unknown
+              compactions?: unknown
+            }
+            telemetry?: {
+              cacheHitPercent?: unknown
+              lastTtftMs?: unknown
+              avgTtftMs?: unknown
+              turnCount?: unknown
+              toolCount?: unknown
+            }
+          } | null
+
+          const cw = raw?.contextWindow
+          if (cw) {
+            const usedTokens = toNonNegInt(cw.usedTokens) ?? 0
+            const maxTokens = toNonNegInt(cw.maxTokens) ?? 0
+            const rawPercent = toFiniteNumber(cw.usedPercent)
+            const usedPercent =
+              rawPercent !== null
+                ? Math.round(rawPercent * 10) / 10
+                : maxTokens > 0
+                  ? Math.round((usedTokens / maxTokens) * 1000) / 10
+                  : null
+            const tel = raw?.telemetry
+
+            const models: ContextModelItem[] = Array.isArray(cw.models)
+              ? cw.models
+                  .filter((m): m is Record<string, unknown> => Boolean(m && typeof m === 'object'))
+                  .map((m) => {
+                    const mUsed = toNonNegInt(m.usedTokens) ?? 0
+                    const mMax = toNonNegInt(m.maxTokens) ?? 0
+                    const mPctRaw = toFiniteNumber(m.usedPercent)
+                    const mPct =
+                      mPctRaw !== null
+                        ? Math.round(mPctRaw * 10) / 10
+                        : mMax > 0
+                          ? Math.round((mUsed / mMax) * 1000) / 10
+                          : null
+                    const nameRaw =
+                      typeof m.shortName === 'string' && m.shortName.trim()
+                        ? m.shortName
+                        : typeof m.fullName === 'string'
+                          ? m.fullName
+                          : 'Model'
+                    return {
+                      shortName: formatCompactModelLabel(nameRaw),
+                      usedTokens: mUsed,
+                      maxTokens: mMax,
+                      usedPercent: mPct
+                    }
+                  })
+                  .filter((m) => m.usedTokens > 0)
+              : []
+
+            const modelRaw =
+              (typeof raw?.modelName === 'string' && raw.modelName.trim()) ||
+              (typeof raw?.latestResponseModel === 'string' && raw.latestResponseModel.trim()) ||
+              'Antigravity'
+
+            const usage: ConversationContextUsage = {
+              available: true,
+              source: 'antigravity',
+              modelLabel: formatCompactModelLabel(modelRaw),
+              usedTokens,
+              maxTokens,
+              usedPercent,
+              freeTokens: maxTokens > 0 ? Math.max(0, maxTokens - usedTokens) : null,
+              cacheHitPercent: toFiniteNumber(tel?.cacheHitPercent),
+              lastTtftMs: toNonNegInt(tel?.lastTtftMs) ?? toNonNegInt(tel?.avgTtftMs),
+              turnCount: toNonNegInt(tel?.turnCount) ?? 0,
+              toolCount: toNonNegInt(tel?.toolCount) ?? 0,
+              compactions: toNonNegInt(cw.compactions) ?? 0,
+              models,
+              categories: Array.isArray(cw.categories)
+                ? aggregateCategories(cw.categories, maxTokens)
+                : [],
+              unavailableReason: ''
+            }
+            setCachedSession(appDataDir, { stamp: latest.stamp, usage })
+            return { usage }
+          }
+        } catch (err) {
+          logError(`agy context error: ${err instanceof Error ? err.message : String(err)}`)
+        }
+      }
+    }
+  }
+
+  const normDetected = detectedAgent?.trim().toLowerCase() ?? ''
+  let dshPendingEmpty = false
+  if (normDetected === 'dsh') {
+    try {
+      let localDir = options.localDir ?? null
+      if (!localDir) {
+        const loc = await resolveWorkspaceLocation(orca, targetKey, {
+          picked,
+          skipWorkspaceListOnCachedDir: true
+        })
+        localDir = loc.remote ? null : loc.dirPath
+      }
+      if (localDir) {
+        let preferredSessionId: string | null = null
+        try {
+          const sessResp = await orca.host.call('agent.listSessions', {
+            workspaceId: targetKey,
+            limit: 10
+          })
+          const dshSessions = (sessResp.sessions ?? []).filter((s) => s.agent === 'dsh')
+          const pickedUpdatedAt = picked?.updatedAt
+          const matchedSess =
+            (picked?.title ? dshSessions.find((s) => s.title === picked.title) : undefined) ??
+            (typeof pickedUpdatedAt === 'number'
+              ? dshSessions.find((s) => Math.abs(s.updatedAt - pickedUpdatedAt) <= 60_000)
+              : undefined) ??
+            dshSessions.find((s) => s.running) ??
+            dshSessions[0]
+          preferredSessionId = matchedSess?.sessionId ?? null
+        } catch {
+          // optional session hint failed; fall back to mtime/updatedAt matching
+        }
+
+        const candidates = listDshSessionCandidates(
+          localDir,
+          preferredSessionId,
+          picked?.updatedAt ?? null
+        )
+        for (const cand of candidates.slice(0, 5)) {
+          const cacheKey = `dsh:${cand.filePath}`
+          const cached = !force ? getCachedSession(cacheKey, cand.stamp) : undefined
+          if (cached) {
+            return { usage: cached.usage, dshModel: cached.dshModel }
+          }
+
+          const { isSubagent, parsed } = await parseDshSessionFile(cand.filePath)
+          if (isSubagent && candidates.length > 1) continue
+
+          if (parsed) {
+            const dshModel =
+              parsed.provider && parsed.model
+                ? { provider: parsed.provider, model: parsed.model }
+                : undefined
+            const usage: ConversationContextUsage = {
+              available: true,
+              source: 'dsh',
+              modelLabel: parsed.modelLabel || 'DSH',
+              usedTokens: parsed.usedTokens,
+              maxTokens: parsed.maxTokens,
+              usedPercent: parsed.usedPercent,
+              freeTokens: parsed.freeTokens,
+              cacheHitPercent: parsed.cacheHitPercent,
+              lastTtftMs: parsed.lastTtftMs,
+              turnCount: parsed.turnCount,
+              toolCount: parsed.toolCount,
+              compactions: parsed.compactions,
+              models: [],
+              categories: parsed.categories,
+              unavailableReason: ''
+            }
+            setCachedSession(cacheKey, { stamp: cand.stamp, usage, dshModel })
+            return { usage, dshModel }
+          }
+
+          if (!isSubagent) dshPendingEmpty = true
+        }
+      }
+    } catch (err) {
+      logError(`dsh context error: ${err instanceof Error ? err.message : String(err)}`)
+    }
+  }
+
+  if (dshPendingEmpty) {
+    return { usage: createEmptyContextUsage('等待首轮回复后显示上下文') }
+  }
+
+  try {
+    const sessResp = await orca.host.call('agent.listSessions', {
+      workspaceId: targetKey,
+      limit: 5
+    })
+    const sessions = sessResp.sessions ?? []
+    const pool = normDetected
+      ? sessions.filter((s) => s.agent?.trim().toLowerCase() === normDetected)
+      : sessions
+    const matched =
+      (picked?.orcaSessionId
+        ? pool.find((s) => s.sessionId === picked.orcaSessionId)
+        : undefined) ??
+      (picked?.title ? pool.find((s) => s.title === picked.title) : undefined) ??
+      pool.find((s) => s.running) ??
+      (!picked?.orcaSessionId ? pool[0] : undefined)
+
+    if (matched && matched.totalTokens > 0) {
+      return {
+        usage: {
+          ...createEmptyContextUsage(''),
+          available: true,
+          source: 'orca-session',
+          modelLabel: formatCompactModelLabel(picked?.agent || matched.agent || 'Agent'),
+          usedTokens: matched.totalTokens,
+          turnCount: matched.messageCount
+        }
+      }
+    }
+  } catch {
+    // ignore fallback errors
+  }
+
+  return {
+    usage: createEmptyContextUsage(
+      picked?.agent ? `当前会话（${picked.agent}）暂不支持上下文拆解` : '当前工作区暂无活跃会话'
+    )
+  }
+}

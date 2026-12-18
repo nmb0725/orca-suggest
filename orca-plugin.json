@@ -1,0 +1,97 @@
+{
+  "manifestVersion": 2,
+  "id": "local-suggest",
+  "name": "Local Suggest",
+  "version": "0.2.0",
+  "description": "Predict your next prompt in a right-sidebar panel using a local OpenAI-compatible model.",
+  "engines": {
+    "orca": ">=1.4.300"
+  },
+  "execution": "trusted-worker",
+  "pluginApi": 1,
+  "main": "worker.ts",
+  "capabilities": [
+    { "kind": "agent:read" },
+    { "kind": "workspace:read" },
+    { "kind": "terminal:send" },
+    { "kind": "terminal:read" },
+    { "kind": "settings:own" }
+  ],
+  "contributes": {
+    "panels": [
+      {
+        "id": "suggest",
+        "title": "预测",
+        "icon": "lightbulb",
+        "entry": "panel.tsx",
+        "ui": "components"
+      }
+    ],
+    "events": [
+      { "on": "agent.status.changed" },
+      { "on": "workspace.changed" }
+    ],
+    "settings": [
+      {
+        "key": "baseUrl",
+        "title": "模型接口地址 (Base URL)",
+        "description": "OpenAI 兼容接口地址，例如 http://127.0.0.1:8000/v1 或 http://127.0.0.1:11434/v1",
+        "type": "string",
+        "default": "http://127.0.0.1:8000/v1",
+        "placeholder": "http://127.0.0.1:11434/v1"
+      },
+      {
+        "key": "model",
+        "title": "模型名 (Model)",
+        "description": "用于预测下一句回复的本地模型 ID。",
+        "type": "string",
+        "default": "qw38",
+        "placeholder": "qw38"
+      },
+      {
+        "key": "apiKey",
+        "title": "API Key (可选)",
+        "description": "留空时自动读取本机 OMLX_API_KEY；无鉴权本地服务（如 Ollama）可留空。",
+        "type": "string",
+        "default": "",
+        "placeholder": "留空自动读取或免鉴权"
+      },
+      {
+        "key": "quickPrompts",
+        "title": "常用快捷指令 (Quick Prompts)",
+        "description": "用 | 或换行分隔多个常用指令，显示在面板顶部一键发送或填入草稿。",
+        "type": "string",
+        "default": "继续|先给方案别改代码|跑测试验证|总结本次改动",
+        "placeholder": "继续|先给方案别改代码|跑测试验证|总结本次改动"
+      }
+    ],
+    "commands": [
+      {
+        "id": "suggest.apply",
+        "title": "Local Suggest: 发送/采纳当前预测"
+      },
+      {
+        "id": "suggest.next",
+        "title": "Local Suggest: 切换下一条预测"
+      },
+      {
+        "id": "suggest.copy",
+        "title": "Local Suggest: 复制当前预测"
+      },
+      {
+        "id": "suggest.refresh",
+        "title": "Local Suggest: 立即重新预测"
+      }
+    ],
+    "keybindings": [
+      {
+        "command": "suggest.apply",
+        "key": "Mod+Shift+Period"
+      },
+      {
+        "command": "suggest.next",
+        "key": "Mod+Shift+BracketRight"
+      }
+    ]
+  }
+}
