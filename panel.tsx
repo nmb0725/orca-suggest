@@ -20,6 +20,7 @@ import {
   Stack,
   Text,
   Textarea,
+  update,
   type PanelContext
 } from 'orca'
 import {
@@ -36,27 +37,59 @@ import {
   createEmptySnapshot
 } from './shared'
 
+type ToastState = { text: string; tone: 'accent' | 'warning' }
+type QuickEditorState = {
+  mode: 'send' | 'draft'
+  open: boolean
+  draft: string
+  saving: boolean
+  notice: string
+}
+type ModelSettingsNotice = { text: string; tone: 'success' | 'warning' | 'neutral' }
+type ModelSettingsState = {
+  open: boolean
+  baseUrl: string
+  model: string
+  apiKey: string
+  hasFallbackKey: boolean
+  testing: boolean
+  saving: boolean
+  notice: ModelSettingsNotice | null
+  models: string[]
+}
+
 const state = atom<PanelSnapshot>(createEmptySnapshot())
 const draft = atom('')
 const busy = atom(false)
-const feedback = atom('')
-const feedbackTone = atom<'accent' | 'warning'>('accent')
-const copiedText = atom('')
-const quickMode = atom<'send' | 'draft'>('send')
-const quickEditOpen = atom(false)
-const quickDraft = atom('')
-const quickSaving = atom(false)
-const quickEditNotice = atom('')
 const confirmKey = atom('')
-const settingsOpen = atom(false)
-const cfgBaseUrl = atom(DEFAULT_BASE_URL)
-const cfgModel = atom('')
-const cfgApiKey = atom('')
-const cfgHasFallbackKey = atom(false)
-const cfgTesting = atom(false)
-const cfgSaving = atom(false)
-const cfgNotice = atom<{ text: string; tone: 'success' | 'warning' | 'neutral' } | null>(null)
-const cfgModels = atom<string[]>([])
+const copiedText = atom('')
+const toast = atom<ToastState>({ text: '', tone: 'accent' })
+const quickEditor = atom<QuickEditorState>({
+  mode: 'send',
+  open: false,
+  draft: '',
+  saving: false,
+  notice: ''
+})
+const modelSettings = atom<ModelSettingsState>({
+  open: false,
+  baseUrl: DEFAULT_BASE_URL,
+  model: '',
+  apiKey: '',
+  hasFallbackKey: false,
+  testing: false,
+  saving: false,
+  notice: null,
+  models: []
+})
+
+function patchQuickEditor(patch: Partial<QuickEditorState>): void {
+  update(quickEditor, (prev) => ({ ...prev, ...patch }))
+}
+
+function patchModelSettings(patch: Partial<ModelSettingsState>): void {
+  update(modelSettings, (prev) => ({ ...prev, ...patch }))
+}
 
 let feedbackTimer: ReturnType<typeof setTimeout> | null = null
 let copiedTimer: ReturnType<typeof setTimeout> | null = null
@@ -113,13 +146,12 @@ function clearCopiedTimer(): void {
 }
 
 function flashFeedback(msg: string, tone: 'accent' | 'warning' = 'accent'): void {
-  set(feedbackTone, tone)
-  set(feedback, msg)
+  set(toast, { text: msg, tone })
   clearFeedbackTimer()
   if (msg) {
     feedbackTimer = setTimeout(() => {
       feedbackTimer = null
-      set(feedback, '')
+      set(toast, { text: '', tone: 'accent' })
     }, 2500)
   }
 }
@@ -231,85 +263,92 @@ async function loadSettingsIntoForm(fallbackSnap?: PanelSnapshot): Promise<void>
   try {
     const res = await plugin.request('suggest.getSettings')
     if (isModelSettingsInfo(res)) {
-      set(cfgBaseUrl, res.baseUrl || DEFAULT_BASE_URL)
-      set(cfgModel, res.model || '')
-      set(cfgApiKey, typeof res.apiKey === 'string' ? res.apiKey : '')
-      set(cfgHasFallbackKey, Boolean(res.hasFallbackApiKey))
+      patchModelSettings({
+        baseUrl: res.baseUrl || DEFAULT_BASE_URL,
+        model: res.model || '',
+        apiKey: typeof res.apiKey === 'string' ? res.apiKey : '',
+        hasFallbackKey: Boolean(res.hasFallbackApiKey)
+      })
       return
     }
   } catch {
     // fall back to current snapshot values
   }
-  if (fallbackSnap?.baseUrl) set(cfgBaseUrl, fallbackSnap.baseUrl)
-  if (fallbackSnap?.model) set(cfgModel, fallbackSnap.model)
+  const fallback: Partial<ModelSettingsState> = {}
+  if (fallbackSnap?.baseUrl) fallback.baseUrl = fallbackSnap.baseUrl
+  if (fallbackSnap?.model) fallback.model = fallbackSnap.model
+  if (Object.keys(fallback).length > 0) patchModelSettings(fallback)
 }
 
 async function handleToggleSettings(forceOpen?: boolean): Promise<void> {
-  const nextOpen = forceOpen ?? !read(settingsOpen)
-  set(settingsOpen, nextOpen)
+  const nextOpen = forceOpen ?? !read(modelSettings).open
   if (nextOpen) {
-    set(cfgNotice, null)
-    set(cfgModels, [])
+    patchModelSettings({ open: true, notice: null, models: [] })
     await loadSettingsIntoForm(read(state))
+  } else {
+    patchModelSettings({ open: false })
   }
 }
 
 async function handleTestConnection(): Promise<void> {
-  if (read(cfgTesting) || read(cfgSaving)) return
-  set(cfgTesting, true)
-  set(cfgNotice, { text: '正在测试连接…', tone: 'neutral' })
+  const current = read(modelSettings)
+  if (current.testing || current.saving) return
+  patchModelSettings({ testing: true, notice: { text: '正在测试连接…', tone: 'neutral' } })
   try {
     const res = await plugin.request('suggest.testConnection', {
-      baseUrl: read(cfgBaseUrl),
-      apiKey: read(cfgApiKey)
+      baseUrl: current.baseUrl,
+      apiKey: current.apiKey
     })
     if (isTestConnectionResult(res)) {
-      set(cfgModels, res.models)
       const suffix = res.durationMs > 0 ? ` (${res.durationMs}ms)` : ''
-      set(cfgNotice, {
-        text: `${res.message}${suffix}`,
-        tone: res.ok ? 'success' : 'warning'
+      patchModelSettings({
+        models: res.models,
+        notice: { text: `${res.message}${suffix}`, tone: res.ok ? 'success' : 'warning' }
       })
     } else {
-      set(cfgNotice, { text: '连接测试返回格式异常', tone: 'warning' })
+      patchModelSettings({ notice: { text: '连接测试返回格式异常', tone: 'warning' } })
     }
   } catch (err) {
-    set(cfgNotice, {
-      text: `连接失败: ${err instanceof Error ? err.message : '未知错误'}`,
-      tone: 'warning'
+    patchModelSettings({
+      notice: {
+        text: `连接失败: ${err instanceof Error ? err.message : '未知错误'}`,
+        tone: 'warning'
+      }
     })
   } finally {
-    set(cfgTesting, false)
+    patchModelSettings({ testing: false })
   }
 }
 
 async function handleSaveSettings(retry = true): Promise<void> {
-  if (read(cfgSaving) || read(cfgTesting)) return
-  set(cfgSaving, true)
-  set(cfgNotice, null)
+  const current = read(modelSettings)
+  if (current.saving || current.testing) return
+  patchModelSettings({ saving: true, notice: null })
   try {
     const res = (await plugin.request('suggest.saveSettings', {
-      baseUrl: read(cfgBaseUrl),
-      model: read(cfgModel),
-      apiKey: read(cfgApiKey),
+      baseUrl: current.baseUrl,
+      model: current.model,
+      apiKey: current.apiKey,
       retry
     })) as { ok?: boolean; message?: string; snapshot?: unknown }
     if (res?.ok) {
       if (isPanelSnapshot(res.snapshot)) {
         applyIncomingSnapshot(res.snapshot)
       }
-      set(settingsOpen, false)
+      patchModelSettings({ open: false })
       flashFeedback('模型设置已保存')
     } else {
-      set(cfgNotice, { text: res?.message || '保存失败', tone: 'warning' })
+      patchModelSettings({ notice: { text: res?.message || '保存失败', tone: 'warning' } })
     }
   } catch (err) {
-    set(cfgNotice, {
-      text: `保存失败: ${err instanceof Error ? err.message : '未知错误'}`,
-      tone: 'warning'
+    patchModelSettings({
+      notice: {
+        text: `保存失败: ${err instanceof Error ? err.message : '未知错误'}`,
+        tone: 'warning'
+      }
     })
   } finally {
-    set(cfgSaving, false)
+    patchModelSettings({ saving: false })
   }
 }
 
@@ -416,9 +455,8 @@ async function persistQuickPrompts(
   nextPrompts: string[],
   okFallbackMsg: string
 ): Promise<boolean> {
-  if (read(quickSaving)) return false
-  set(quickSaving, true)
-  set(quickEditNotice, '')
+  if (read(quickEditor).saving) return false
+  patchQuickEditor({ saving: true, notice: '' })
   try {
     const res = (await plugin.request('suggest.saveQuickPrompts', {
       prompts: nextPrompts
@@ -428,39 +466,39 @@ async function persistQuickPrompts(
       flashFeedback(res.message || okFallbackMsg)
       return true
     }
-    set(quickEditNotice, res?.message || '保存失败')
+    patchQuickEditor({ notice: res?.message || '保存失败' })
     return false
   } catch (err) {
-    set(quickEditNotice, `保存失败: ${err instanceof Error ? err.message : '未知错误'}`)
+    patchQuickEditor({ notice: `保存失败: ${err instanceof Error ? err.message : '未知错误'}` })
     return false
   } finally {
-    set(quickSaving, false)
+    patchQuickEditor({ saving: false })
   }
 }
 
 async function handleAddQuickPrompt(raw: string): Promise<void> {
   const clean = raw.replace(/[|\r\n｜]+/g, ' ').replace(/\s+/g, ' ').trim()
   if (!clean) {
-    set(quickEditNotice, '请输入指令内容')
+    patchQuickEditor({ notice: '请输入指令内容' })
     return
   }
   const current = read(state).quickPrompts
   if (current.includes(clean)) {
-    set(quickEditNotice, '该指令已存在')
+    patchQuickEditor({ notice: '该指令已存在' })
     return
   }
   if (current.length >= 12) {
-    set(quickEditNotice, '最多保留 12 条常用指令')
+    patchQuickEditor({ notice: '最多保留 12 条常用指令' })
     return
   }
   const ok = await persistQuickPrompts([...current, clean], '常用指令已更新')
-  if (ok) set(quickDraft, '')
+  if (ok) patchQuickEditor({ draft: '' })
 }
 
 async function handleRemoveQuickPrompt(targetPrompt: string): Promise<void> {
   const current = read(state).quickPrompts
   if (current.length <= 1) {
-    set(quickEditNotice, '至少保留 1 条，或点「恢复默认」')
+    patchQuickEditor({ notice: '至少保留 1 条，或点「恢复默认」' })
     return
   }
   const next = current.filter((item) => item !== targetPrompt)
@@ -468,9 +506,8 @@ async function handleRemoveQuickPrompt(targetPrompt: string): Promise<void> {
 }
 
 async function handleResetQuickPrompts(): Promise<void> {
-  if (read(quickSaving)) return
-  set(quickSaving, true)
-  set(quickEditNotice, '')
+  if (read(quickEditor).saving) return
+  patchQuickEditor({ saving: true, notice: '' })
   try {
     const res = (await plugin.request('suggest.saveQuickPrompts', { reset: true })) as {
       ok?: boolean
@@ -481,12 +518,14 @@ async function handleResetQuickPrompts(): Promise<void> {
       if (isPanelSnapshot(res.snapshot)) applyIncomingSnapshot(res.snapshot)
       flashFeedback(res.message || '已恢复默认常用指令')
     } else {
-      set(quickEditNotice, res?.message || '恢复默认失败')
+      patchQuickEditor({ notice: res?.message || '恢复默认失败' })
     }
   } catch (err) {
-    set(quickEditNotice, `恢复默认失败: ${err instanceof Error ? err.message : '未知错误'}`)
+    patchQuickEditor({
+      notice: `恢复默认失败: ${err instanceof Error ? err.message : '未知错误'}`
+    })
   } finally {
-    set(quickSaving, false)
+    patchQuickEditor({ saving: false })
   }
 }
 
@@ -789,24 +828,9 @@ function ContextCard(props: {
   )
 }
 
-function QuickPromptsCard(props: {
-  quickPrompts: string[]
-  mode: 'send' | 'draft'
-  isBusy: boolean
-  isQuickEditOpen: boolean
-  quickDraftValue: string
-  isQuickSaving: boolean
-  quickEditNoticeValue: string
-}): OrcaNode {
-  const {
-    quickPrompts,
-    mode,
-    isBusy,
-    isQuickEditOpen,
-    quickDraftValue,
-    isQuickSaving,
-    quickEditNoticeValue
-  } = props
+function QuickPromptsCard(props: { quickPrompts: string[]; isBusy: boolean }): OrcaNode {
+  const { quickPrompts, isBusy } = props
+  const qe = read(quickEditor)
   return (
     <Box border radius="md" padding="sm" background="card" gap="xs">
       <Row justify="between" align="center" gap="xs">
@@ -817,39 +841,37 @@ function QuickPromptsCard(props: {
           <Button
             size="xs"
             variant="ghost"
-            tooltip={mode === 'send' ? '点击切换为「先填入草稿」' : '点击切换为「一键直接发送」'}
-            onPress={() => set(quickMode, mode === 'send' ? 'draft' : 'send')}
+            tooltip={qe.mode === 'send' ? '点击切换为「先填入草稿」' : '点击切换为「一键直接发送」'}
+            onPress={() => patchQuickEditor({ mode: qe.mode === 'send' ? 'draft' : 'send' })}
           >
-            {mode === 'send' ? '点按直发' : '点按填草稿'}
+            {qe.mode === 'send' ? '点按直发' : '点按填草稿'}
           </Button>
           <IconButton
             icon="settings"
-            label={isQuickEditOpen ? '收起常用指令设置' : '管理常用指令'}
+            label={qe.open ? '收起常用指令设置' : '管理常用指令'}
             size="xs"
-            variant={isQuickEditOpen ? 'solid' : 'ghost'}
-            tone={isQuickEditOpen ? 'accent' : 'neutral'}
+            variant={qe.open ? 'solid' : 'ghost'}
+            tone={qe.open ? 'accent' : 'neutral'}
             disabled={isBusy}
             onPress={() => {
-              const next = !isQuickEditOpen
-              set(quickEditOpen, next)
-              set(quickEditNotice, '')
-              if (next) set(quickDraft, '')
+              const next = !qe.open
+              patchQuickEditor({ open: next, notice: '', ...(next ? { draft: '' } : {}) })
             }}
           />
         </Row>
       </Row>
-      {isQuickEditOpen ? (
+      {qe.open ? (
         <Stack gap="xs">
           <Row gap="xs" align="center">
             <Box grow>
               <Input
                 label="新增常用指令"
                 labelHidden
-                value={quickDraftValue}
+                value={qe.draft}
                 placeholder="输入新指令，回车或点添加…"
                 maxLength={80}
-                disabled={isQuickSaving}
-                onChange={(v) => set(quickDraft, v)}
+                disabled={qe.saving}
+                onChange={(v) => patchQuickEditor({ draft: v })}
                 onSubmit={(v) => void handleAddQuickPrompt(v)}
               />
             </Box>
@@ -858,8 +880,8 @@ function QuickPromptsCard(props: {
               variant="solid"
               tone="accent"
               icon="add"
-              disabled={isQuickSaving || !quickDraftValue.trim()}
-              onPress={() => void handleAddQuickPrompt(quickDraftValue)}
+              disabled={qe.saving || !qe.draft.trim()}
+              onPress={() => void handleAddQuickPrompt(qe.draft)}
             >
               添加
             </Button>
@@ -875,15 +897,15 @@ function QuickPromptsCard(props: {
                   label={`删除 ${prompt}`}
                   size="xs"
                   variant="ghost"
-                  disabled={isQuickSaving}
+                  disabled={qe.saving}
                   onPress={() => void handleRemoveQuickPrompt(prompt)}
                 />
               </Row>
             ))}
           </Box>
-          {quickEditNoticeValue ? (
+          {qe.notice ? (
             <Text size="xs" tone="warning">
-              {quickEditNoticeValue}
+              {qe.notice}
             </Text>
           ) : null}
           <Row justify="between" align="center" gap="xs">
@@ -894,7 +916,7 @@ function QuickPromptsCard(props: {
               <Button
                 size="xs"
                 variant="ghost"
-                disabled={isQuickSaving}
+                disabled={qe.saving}
                 onPress={() => void handleResetQuickPrompts()}
               >
                 恢复默认
@@ -902,11 +924,8 @@ function QuickPromptsCard(props: {
               <Button
                 size="xs"
                 variant="outline"
-                disabled={isQuickSaving}
-                onPress={() => {
-                  set(quickEditOpen, false)
-                  set(quickEditNotice, '')
-                }}
+                disabled={qe.saving}
+                onPress={() => patchQuickEditor({ open: false, notice: '' })}
               >
                 完成
               </Button>
@@ -921,9 +940,9 @@ function QuickPromptsCard(props: {
               size="xs"
               variant="outline"
               disabled={isBusy}
-              tooltip={mode === 'send' ? `直接发送：${prompt}` : `填入草稿：${prompt}`}
+              tooltip={qe.mode === 'send' ? `直接发送：${prompt}` : `填入草稿：${prompt}`}
               onPress={() => {
-                if (mode === 'send') {
+                if (qe.mode === 'send') {
                   void handleSend(prompt, false)
                 } else {
                   set(draft, prompt)
@@ -1013,18 +1032,9 @@ function PinnedCard(props: {
   )
 }
 
-function ModelSettingsCard(props: {
-  baseUrl: string
-  model: string
-  apiKey: string
-  hasFallbackKey: boolean
-  testing: boolean
-  saving: boolean
-  notice: { text: string; tone: 'success' | 'warning' | 'neutral' } | null
-  models: string[]
-}): OrcaNode {
-  const { baseUrl, model, apiKey, hasFallbackKey, testing, saving, notice, models } = props
-  const cfgBusy = testing || saving
+function ModelSettingsCard(): OrcaNode {
+  const cfg = read(modelSettings)
+  const cfgBusy = cfg.testing || cfg.saving
   return (
     <Box border="accent" radius="md" padding="sm" background="card" gap="xs">
       <Row justify="between" align="center" gap="xs">
@@ -1037,39 +1047,39 @@ function ModelSettingsCard(props: {
           size="xs"
           variant="ghost"
           disabled={cfgBusy}
-          onPress={() => set(settingsOpen, false)}
+          onPress={() => patchModelSettings({ open: false })}
         />
       </Row>
       <Input
         label="接口地址 (Base URL)"
-        value={baseUrl}
+        value={cfg.baseUrl}
         placeholder="http://127.0.0.1:8000/v1"
         disabled={cfgBusy}
-        onChange={(v) => set(cfgBaseUrl, v)}
+        onChange={(v) => patchModelSettings({ baseUrl: v })}
         onSubmit={() => void handleSaveSettings(true)}
       />
       <Input
         label="模型名 (Model)"
-        value={model}
+        value={cfg.model}
         placeholder="qw38"
         disabled={cfgBusy}
-        onChange={(v) => set(cfgModel, v)}
+        onChange={(v) => patchModelSettings({ model: v })}
         onSubmit={() => void handleSaveSettings(true)}
       />
-      {models.length > 0 ? (
+      {cfg.models.length > 0 ? (
         <Stack gap="xs">
           <Text muted size="xs">
             点击选择服务端模型：
           </Text>
           <Row gap="xs" wrap>
-            {models.slice(0, 10).map((m) => (
+            {cfg.models.slice(0, 10).map((m) => (
               <Button
                 key={m}
                 size="xs"
-                variant={m === model ? 'solid' : 'outline'}
-                tone={m === model ? 'accent' : 'neutral'}
+                variant={m === cfg.model ? 'solid' : 'outline'}
+                tone={m === cfg.model ? 'accent' : 'neutral'}
                 disabled={cfgBusy}
-                onPress={() => set(cfgModel, m)}
+                onPress={() => patchModelSettings({ model: m })}
               >
                 {m}
               </Button>
@@ -1080,19 +1090,19 @@ function ModelSettingsCard(props: {
       <Input
         label="API Key (可选)"
         type="password"
-        value={apiKey}
-        placeholder={hasFallbackKey ? '留空将沿用本机 OMLX_API_KEY' : '免鉴权服务（如 Ollama）可留空'}
+        value={cfg.apiKey}
+        placeholder={cfg.hasFallbackKey ? '留空将沿用本机 OMLX_API_KEY' : '免鉴权服务（如 Ollama）可留空'}
         disabled={cfgBusy}
-        onChange={(v) => set(cfgApiKey, v)}
+        onChange={(v) => patchModelSettings({ apiKey: v })}
         onSubmit={() => void handleSaveSettings(true)}
       />
-      {notice ? (
+      {cfg.notice ? (
         <Text
           size="xs"
-          tone={notice.tone === 'neutral' ? undefined : notice.tone}
-          muted={notice.tone === 'neutral'}
+          tone={cfg.notice.tone === 'neutral' ? undefined : cfg.notice.tone}
+          muted={cfg.notice.tone === 'neutral'}
         >
-          {notice.text}
+          {cfg.notice.text}
         </Text>
       ) : null}
       <Row justify="between" align="center" gap="xs">
@@ -1100,20 +1110,20 @@ function ModelSettingsCard(props: {
           size="xs"
           variant="outline"
           icon="plug"
-          disabled={cfgBusy || !baseUrl.trim()}
+          disabled={cfgBusy || !cfg.baseUrl.trim()}
           onPress={() => void handleTestConnection()}
         >
-          {testing ? '测试中…' : '测试连接'}
+          {cfg.testing ? '测试中…' : '测试连接'}
         </Button>
         <Button
           size="xs"
           variant="solid"
           tone="accent"
           icon="check"
-          disabled={cfgBusy || !baseUrl.trim()}
+          disabled={cfgBusy || !cfg.baseUrl.trim()}
           onPress={() => void handleSaveSettings(true)}
         >
-          {saving ? '保存中…' : '保存并重试'}
+          {cfg.saving ? '保存中…' : '保存并重试'}
         </Button>
       </Row>
     </Box>
@@ -1123,41 +1133,14 @@ function ModelSettingsCard(props: {
 function PredictionSection(props: {
   s: PanelSnapshot
   pinnedSet: Set<string>
-  draftValue: string
-  workerNotice: string
-  transientFeedback: string
-  transientFeedbackTone: 'accent' | 'warning'
-  copiedValue: string
   isBusy: boolean
-  isSettingsOpen: boolean
-  baseUrl: string
-  model: string
-  apiKey: string
-  hasFallbackKey: boolean
-  testing: boolean
-  saving: boolean
-  cfgNoticeValue: { text: string; tone: 'success' | 'warning' | 'neutral' } | null
-  models: string[]
 }): OrcaNode {
-  const {
-    s,
-    pinnedSet,
-    draftValue,
-    workerNotice,
-    transientFeedback,
-    transientFeedbackTone,
-    copiedValue,
-    isBusy,
-    isSettingsOpen,
-    baseUrl,
-    model,
-    apiKey,
-    hasFallbackKey,
-    testing,
-    saving,
-    cfgNoticeValue,
-    models
-  } = props
+  const { s, pinnedSet, isBusy } = props
+  const draftValue = read(draft)
+  const toastState = read(toast)
+  const copiedValue = read(copiedText)
+  const isSettingsOpen = read(modelSettings).open
+  const workerNotice = s.notice
   const modKey = s.modKey ?? 'Ctrl/Cmd'
   const isConfigError =
     s.status === 'error' && (s.errorKind === 'connection' || s.errorKind === 'model')
@@ -1203,18 +1186,7 @@ function PredictionSection(props: {
         </Row>
       </Row>
 
-      {isSettingsOpen
-        ? ModelSettingsCard({
-            baseUrl,
-            model,
-            apiKey,
-            hasFallbackKey,
-            testing,
-            saving,
-            notice: cfgNoticeValue,
-            models
-          })
-        : null}
+      {isSettingsOpen ? ModelSettingsCard() : null}
 
       {s.status === 'loading' || s.status === 'working' ? (
         <Box border radius="md" padding="sm" background="card">
@@ -1335,11 +1307,11 @@ function PredictionSection(props: {
         <Row justify="between" align="center" gap="xs">
           <Text
             size="xs"
-            tone={transientFeedback ? transientFeedbackTone : undefined}
-            muted={!transientFeedback}
+            tone={toastState.text ? toastState.tone : undefined}
+            muted={!toastState.text}
             truncate
           >
-            {transientFeedback || `${modKey}+Enter 发送 · 点右上角⚙换模型`}
+            {toastState.text || `${modKey}+Enter 发送 · 点右上角⚙换模型`}
           </Text>
           <Button
             size="xs"
@@ -1364,26 +1336,7 @@ function PredictionSection(props: {
 export default function Panel() {
   const s = read(state)
   const isBusy = read(busy)
-  const draftValue = read(draft)
-  const mode = read(quickMode)
-  const isQuickEditOpen = read(quickEditOpen)
-  const quickDraftValue = read(quickDraft)
-  const isQuickSaving = read(quickSaving)
-  const quickEditNoticeValue = read(quickEditNotice)
   const activeConfirmKey = read(confirmKey)
-  const isSettingsOpen = read(settingsOpen)
-  const baseUrl = read(cfgBaseUrl)
-  const model = read(cfgModel)
-  const apiKey = read(cfgApiKey)
-  const hasFallbackKey = read(cfgHasFallbackKey)
-  const testing = read(cfgTesting)
-  const saving = read(cfgSaving)
-  const cfgNoticeValue = read(cfgNotice)
-  const models = read(cfgModels)
-  const transientFeedback = read(feedback)
-  const transientFeedbackTone = read(feedbackTone)
-  const copiedValue = read(copiedText)
-  const workerNotice = s.notice
 
   const quickPrompts =
     Array.isArray(s.quickPrompts) && s.quickPrompts.length > 0
@@ -1402,37 +1355,11 @@ export default function Panel() {
           isBusy,
           activeConfirmKey
         })}
-        {QuickPromptsCard({
-          quickPrompts,
-          mode,
-          isBusy,
-          isQuickEditOpen,
-          quickDraftValue,
-          isQuickSaving,
-          quickEditNoticeValue
-        })}
+        {QuickPromptsCard({ quickPrompts, isBusy })}
         {PinnedCard({ pinned, targetKind: s.targetKind, isBusy })}
       </Stack>
 
-      {PredictionSection({
-        s,
-        pinnedSet: new Set(pinned),
-        draftValue,
-        workerNotice,
-        transientFeedback,
-        transientFeedbackTone,
-        copiedValue,
-        isBusy,
-        isSettingsOpen,
-        baseUrl,
-        model,
-        apiKey,
-        hasFallbackKey,
-        testing,
-        saving,
-        cfgNoticeValue,
-        models
-      })}
+      {PredictionSection({ s, pinnedSet: new Set(pinned), isBusy })}
     </Box>
   )
 }
