@@ -372,11 +372,17 @@ async function listWorkspaceAgents(
   return req
 }
 
-function spawnPipeText(cmd: string, args: string[], text: string): Promise<void> {
+function spawnPipeText(
+  cmd: string,
+  args: string[],
+  text: string,
+  env?: NodeJS.ProcessEnv
+): Promise<void> {
   return new Promise((resolve, reject) => {
     const proc = spawn(cmd, args, {
       stdio: ['pipe', 'ignore', 'ignore'],
-      windowsHide: true
+      windowsHide: true,
+      ...(env ? { env } : {})
     })
     proc.on('error', reject)
     proc.on('close', (code) => {
@@ -386,13 +392,18 @@ function spawnPipeText(cmd: string, args: string[], text: string): Promise<void>
     proc.stdin.on('error', () => {
       // ignore EPIPE if child exits early
     })
-    proc.stdin.end(text)
+    proc.stdin.end(Buffer.from(text, 'utf8'))
   })
 }
 
 async function copyToClipboard(text: string): Promise<void> {
   if (process.platform === 'darwin') {
-    await spawnPipeText('pbcopy', [], text)
+    const pbcopyBin = existsSync('/usr/bin/pbcopy') ? '/usr/bin/pbcopy' : 'pbcopy'
+    await spawnPipeText(pbcopyBin, [], text, {
+      ...process.env,
+      LANG: 'en_US.UTF-8',
+      LC_CTYPE: 'UTF-8'
+    })
     return
   }
 
@@ -408,7 +419,7 @@ async function copyToClipboard(text: string): Promise<void> {
           '-NonInteractive',
           '-Sta',
           '-Command',
-          '[Console]::InputEncoding = [System.Text.Encoding]::UTF8; Set-Clipboard -Value ([Console]::In.ReadToEnd())'
+          '$r = New-Object System.IO.StreamReader([Console]::OpenStandardInput(), [System.Text.Encoding]::UTF8); Set-Clipboard -Value $r.ReadToEnd()'
         ],
         text
       )
@@ -1795,6 +1806,54 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
     }
 
     return { ok: true, message: '设置已保存', snapshot: snapshotFor(focusedWorkspaceId) }
+  })
+
+  orca.panels.handle('suggest.saveQuickPrompts', async (input) => {
+    if (readBoolField(input, 'reset')) {
+      try {
+        await orca.settings.set('quickPrompts', DEFAULT_QUICK_PROMPTS.join('|'))
+      } catch (err) {
+        return {
+          ok: false,
+          message: `保存失败: ${sanitizeLine(err instanceof Error ? err.message : String(err), 60)}`
+        }
+      }
+      config.quickPrompts = [...DEFAULT_QUICK_PROMPTS]
+      broadcastState(orca)
+      return { ok: true, message: '已恢复默认常用指令', snapshot: snapshotFor(focusedWorkspaceId) }
+    }
+
+    const rawPrompts =
+      input && typeof input === 'object' ? (input as Record<string, unknown>).prompts : undefined
+    if (!Array.isArray(rawPrompts)) {
+      return { ok: false, message: '常用指令格式不正确' }
+    }
+
+    const seen = new Set<string>()
+    const cleaned: string[] = []
+    for (const item of rawPrompts) {
+      if (typeof item !== 'string') continue
+      const normalized = sanitizeLine(item.replace(/[|\r\n｜]+/g, ' '), 80)
+      if (!normalized || seen.has(normalized)) continue
+      seen.add(normalized)
+      cleaned.push(normalized)
+      if (cleaned.length >= 12) break
+    }
+    if (cleaned.length === 0) {
+      return { ok: false, message: '至少保留 1 条常用指令' }
+    }
+
+    try {
+      await orca.settings.set('quickPrompts', cleaned.join('|'))
+    } catch (err) {
+      return {
+        ok: false,
+        message: `保存失败: ${sanitizeLine(err instanceof Error ? err.message : String(err), 60)}`
+      }
+    }
+    config.quickPrompts = cleaned
+    broadcastState(orca)
+    return { ok: true, message: '常用指令已更新', snapshot: snapshotFor(focusedWorkspaceId) }
   })
 
   orca.panels.handle('suggest.copy', async (input) => {

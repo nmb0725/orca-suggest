@@ -40,7 +40,13 @@ const state = atom<PanelSnapshot>(createEmptySnapshot())
 const draft = atom('')
 const busy = atom(false)
 const feedback = atom('')
+const feedbackTone = atom<'accent' | 'warning'>('accent')
+const copiedText = atom('')
 const quickMode = atom<'send' | 'draft'>('send')
+const quickEditOpen = atom(false)
+const quickDraft = atom('')
+const quickSaving = atom(false)
+const quickEditNotice = atom('')
 const confirmKey = atom('')
 const settingsOpen = atom(false)
 const cfgBaseUrl = atom(DEFAULT_BASE_URL)
@@ -53,6 +59,7 @@ const cfgNotice = atom<{ text: string; tone: 'success' | 'warning' | 'neutral' }
 const cfgModels = atom<string[]>([])
 
 let feedbackTimer: ReturnType<typeof setTimeout> | null = null
+let copiedTimer: ReturnType<typeof setTimeout> | null = null
 let confirmTimer: ReturnType<typeof setTimeout> | null = null
 let lastAppliedHandoffDraftId = 0
 
@@ -98,7 +105,15 @@ function clearFeedbackTimer(): void {
   }
 }
 
-function flashFeedback(msg: string): void {
+function clearCopiedTimer(): void {
+  if (copiedTimer) {
+    clearTimeout(copiedTimer)
+    copiedTimer = null
+  }
+}
+
+function flashFeedback(msg: string, tone: 'accent' | 'warning' = 'accent'): void {
+  set(feedbackTone, tone)
   set(feedback, msg)
   clearFeedbackTimer()
   if (msg) {
@@ -147,6 +162,7 @@ export function setup(ctx: PanelContext): void {
       dispose: () => {
         clearConfirm()
         clearFeedbackTimer()
+        clearCopiedTimer()
       }
     }
   )
@@ -165,7 +181,7 @@ async function withBusy(fallbackMsg: string, fn: () => Promise<void>): Promise<v
   try {
     await fn()
   } catch (err) {
-    flashFeedback(err instanceof Error ? err.message : fallbackMsg)
+    flashFeedback(err instanceof Error ? err.message : fallbackMsg, 'warning')
   } finally {
     set(busy, false)
   }
@@ -176,7 +192,7 @@ async function runQuickAction(fallbackMsg: string, fn: () => Promise<void>): Pro
   try {
     await fn()
   } catch (err) {
-    flashFeedback(err instanceof Error ? err.message : fallbackMsg)
+    flashFeedback(err instanceof Error ? err.message : fallbackMsg, 'warning')
   }
 }
 
@@ -378,10 +394,100 @@ function handleCopy(text: string): Promise<void> {
   const trimmed = text.trim()
   if (!trimmed) return Promise.resolve()
   return runQuickAction('复制失败', async () => {
-    const res = await plugin.request('suggest.copy', { text: trimmed })
-    const msg = readMessageField(res)
-    if (msg) flashFeedback(msg)
+    const res = (await plugin.request('suggest.copy', { text: trimmed })) as {
+      ok?: boolean
+      message?: string
+    }
+    if (res?.ok !== false) {
+      clearCopiedTimer()
+      set(copiedText, trimmed)
+      copiedTimer = setTimeout(() => {
+        copiedTimer = null
+        set(copiedText, '')
+      }, 1800)
+      flashFeedback(res?.message || '已复制')
+    } else {
+      flashFeedback(res.message || '复制失败', 'warning')
+    }
   })
+}
+
+async function persistQuickPrompts(
+  nextPrompts: string[],
+  okFallbackMsg: string
+): Promise<boolean> {
+  if (read(quickSaving)) return false
+  set(quickSaving, true)
+  set(quickEditNotice, '')
+  try {
+    const res = (await plugin.request('suggest.saveQuickPrompts', {
+      prompts: nextPrompts
+    })) as { ok?: boolean; message?: string; snapshot?: unknown }
+    if (res?.ok) {
+      if (isPanelSnapshot(res.snapshot)) applyIncomingSnapshot(res.snapshot)
+      flashFeedback(res.message || okFallbackMsg)
+      return true
+    }
+    set(quickEditNotice, res?.message || '保存失败')
+    return false
+  } catch (err) {
+    set(quickEditNotice, `保存失败: ${err instanceof Error ? err.message : '未知错误'}`)
+    return false
+  } finally {
+    set(quickSaving, false)
+  }
+}
+
+async function handleAddQuickPrompt(raw: string): Promise<void> {
+  const clean = raw.replace(/[|\r\n｜]+/g, ' ').replace(/\s+/g, ' ').trim()
+  if (!clean) {
+    set(quickEditNotice, '请输入指令内容')
+    return
+  }
+  const current = read(state).quickPrompts
+  if (current.includes(clean)) {
+    set(quickEditNotice, '该指令已存在')
+    return
+  }
+  if (current.length >= 12) {
+    set(quickEditNotice, '最多保留 12 条常用指令')
+    return
+  }
+  const ok = await persistQuickPrompts([...current, clean], '常用指令已更新')
+  if (ok) set(quickDraft, '')
+}
+
+async function handleRemoveQuickPrompt(targetPrompt: string): Promise<void> {
+  const current = read(state).quickPrompts
+  if (current.length <= 1) {
+    set(quickEditNotice, '至少保留 1 条，或点「恢复默认」')
+    return
+  }
+  const next = current.filter((item) => item !== targetPrompt)
+  await persistQuickPrompts(next, '已移除常用指令')
+}
+
+async function handleResetQuickPrompts(): Promise<void> {
+  if (read(quickSaving)) return
+  set(quickSaving, true)
+  set(quickEditNotice, '')
+  try {
+    const res = (await plugin.request('suggest.saveQuickPrompts', { reset: true })) as {
+      ok?: boolean
+      message?: string
+      snapshot?: unknown
+    }
+    if (res?.ok) {
+      if (isPanelSnapshot(res.snapshot)) applyIncomingSnapshot(res.snapshot)
+      flashFeedback(res.message || '已恢复默认常用指令')
+    } else {
+      set(quickEditNotice, res?.message || '恢复默认失败')
+    }
+  } catch (err) {
+    set(quickEditNotice, `恢复默认失败: ${err instanceof Error ? err.message : '未知错误'}`)
+  } finally {
+    set(quickSaving, false)
+  }
 }
 
 function formatDuration(ms: number): string {
@@ -687,44 +793,149 @@ function QuickPromptsCard(props: {
   quickPrompts: string[]
   mode: 'send' | 'draft'
   isBusy: boolean
+  isQuickEditOpen: boolean
+  quickDraftValue: string
+  isQuickSaving: boolean
+  quickEditNoticeValue: string
 }): OrcaNode {
-  const { quickPrompts, mode, isBusy } = props
+  const {
+    quickPrompts,
+    mode,
+    isBusy,
+    isQuickEditOpen,
+    quickDraftValue,
+    isQuickSaving,
+    quickEditNoticeValue
+  } = props
   return (
     <Box border radius="md" padding="sm" background="card" gap="xs">
       <Row justify="between" align="center" gap="xs">
         <Text size="xs" weight="semibold">
           常用指令
         </Text>
-        <Button
-          size="xs"
-          variant="ghost"
-          tooltip={mode === 'send' ? '点击切换为「先填入草稿」' : '点击切换为「一键直接发送」'}
-          onPress={() => set(quickMode, mode === 'send' ? 'draft' : 'send')}
-        >
-          {mode === 'send' ? '点按直发' : '点按填草稿'}
-        </Button>
-      </Row>
-      <Row gap="xs" wrap>
-        {quickPrompts.map((prompt) => (
+        <Row gap="xs" align="center">
           <Button
-            key={prompt}
             size="xs"
-            variant="outline"
-            disabled={isBusy}
-            tooltip={mode === 'send' ? `直接发送：${prompt}` : `填入草稿：${prompt}`}
-            onPress={() => {
-              if (mode === 'send') {
-                void handleSend(prompt, false)
-              } else {
-                set(draft, prompt)
-                flashFeedback('已填入底部草稿')
-              }
-            }}
+            variant="ghost"
+            tooltip={mode === 'send' ? '点击切换为「先填入草稿」' : '点击切换为「一键直接发送」'}
+            onPress={() => set(quickMode, mode === 'send' ? 'draft' : 'send')}
           >
-            {prompt}
+            {mode === 'send' ? '点按直发' : '点按填草稿'}
           </Button>
-        ))}
+          <IconButton
+            icon="settings"
+            label={isQuickEditOpen ? '收起常用指令设置' : '管理常用指令'}
+            size="xs"
+            variant={isQuickEditOpen ? 'solid' : 'ghost'}
+            tone={isQuickEditOpen ? 'accent' : 'neutral'}
+            disabled={isBusy}
+            onPress={() => {
+              const next = !isQuickEditOpen
+              set(quickEditOpen, next)
+              set(quickEditNotice, '')
+              if (next) set(quickDraft, '')
+            }}
+          />
+        </Row>
       </Row>
+      {isQuickEditOpen ? (
+        <Stack gap="xs">
+          <Row gap="xs" align="center">
+            <Box grow>
+              <Input
+                label="新增常用指令"
+                labelHidden
+                value={quickDraftValue}
+                placeholder="输入新指令，回车或点添加…"
+                maxLength={80}
+                disabled={isQuickSaving}
+                onChange={(v) => set(quickDraft, v)}
+                onSubmit={(v) => void handleAddQuickPrompt(v)}
+              />
+            </Box>
+            <Button
+              size="xs"
+              variant="solid"
+              tone="accent"
+              icon="add"
+              disabled={isQuickSaving || !quickDraftValue.trim()}
+              onPress={() => void handleAddQuickPrompt(quickDraftValue)}
+            >
+              添加
+            </Button>
+          </Row>
+          <Box direction="column" gap="xs" maxHeight={180} scroll="y">
+            {quickPrompts.map((prompt) => (
+              <Row key={prompt} justify="between" align="center" gap="xs">
+                <Text size="xs" truncate>
+                  {prompt}
+                </Text>
+                <IconButton
+                  icon="close"
+                  label={`删除 ${prompt}`}
+                  size="xs"
+                  variant="ghost"
+                  disabled={isQuickSaving}
+                  onPress={() => void handleRemoveQuickPrompt(prompt)}
+                />
+              </Row>
+            ))}
+          </Box>
+          {quickEditNoticeValue ? (
+            <Text size="xs" tone="warning">
+              {quickEditNoticeValue}
+            </Text>
+          ) : null}
+          <Row justify="between" align="center" gap="xs">
+            <Text muted size="xs">
+              {`共 ${quickPrompts.length}/12 条`}
+            </Text>
+            <Row gap="xs" align="center">
+              <Button
+                size="xs"
+                variant="ghost"
+                disabled={isQuickSaving}
+                onPress={() => void handleResetQuickPrompts()}
+              >
+                恢复默认
+              </Button>
+              <Button
+                size="xs"
+                variant="outline"
+                disabled={isQuickSaving}
+                onPress={() => {
+                  set(quickEditOpen, false)
+                  set(quickEditNotice, '')
+                }}
+              >
+                完成
+              </Button>
+            </Row>
+          </Row>
+        </Stack>
+      ) : (
+        <Row gap="xs" wrap>
+          {quickPrompts.map((prompt) => (
+            <Button
+              key={prompt}
+              size="xs"
+              variant="outline"
+              disabled={isBusy}
+              tooltip={mode === 'send' ? `直接发送：${prompt}` : `填入草稿：${prompt}`}
+              onPress={() => {
+                if (mode === 'send') {
+                  void handleSend(prompt, false)
+                } else {
+                  set(draft, prompt)
+                  flashFeedback('已填入底部草稿')
+                }
+              }}
+            >
+              {prompt}
+            </Button>
+          ))}
+        </Row>
+      )}
     </Box>
   )
 }
@@ -913,7 +1124,10 @@ function PredictionSection(props: {
   s: PanelSnapshot
   pinnedSet: Set<string>
   draftValue: string
-  noticeText: string
+  workerNotice: string
+  transientFeedback: string
+  transientFeedbackTone: 'accent' | 'warning'
+  copiedValue: string
   isBusy: boolean
   isSettingsOpen: boolean
   baseUrl: string
@@ -929,7 +1143,10 @@ function PredictionSection(props: {
     s,
     pinnedSet,
     draftValue,
-    noticeText,
+    workerNotice,
+    transientFeedback,
+    transientFeedbackTone,
+    copiedValue,
     isBusy,
     isSettingsOpen,
     baseUrl,
@@ -1053,10 +1270,11 @@ function PredictionSection(props: {
                     onPress={() => void handleTogglePin(text)}
                   />
                   <IconButton
-                    icon="copy"
-                    label="复制"
+                    icon={copiedValue === text ? 'check' : 'copy'}
+                    label={copiedValue === text ? '已复制' : '复制'}
                     size="xs"
                     variant="ghost"
+                    tone={copiedValue === text ? 'success' : 'neutral'}
                     disabled={isBusy}
                     onPress={() => void handleCopy(text)}
                   />
@@ -1077,7 +1295,7 @@ function PredictionSection(props: {
         <Box border="warning" radius="md" padding="sm" background="card" gap="xs">
           <Row justify="between" align="center" gap="xs">
             <Text size="xs" tone="warning">
-              {noticeText || '预测模型连接失败'}
+              {workerNotice || '预测模型连接失败'}
             </Text>
             <Button
               size="xs"
@@ -1096,9 +1314,9 @@ function PredictionSection(props: {
             </Text>
           ) : null}
         </Box>
-      ) : noticeText ? (
+      ) : workerNotice ? (
         <Text size="xs" tone={s.status === 'error' ? 'warning' : 'accent'}>
-          {noticeText}
+          {workerNotice}
         </Text>
       ) : null}
 
@@ -1114,9 +1332,14 @@ function PredictionSection(props: {
           onChange={(v) => set(draft, v)}
           onSubmit={(v) => void handleSend(v, true)}
         />
-        <Row justify="between" align="center">
-          <Text muted size="xs">
-            {`${modKey}+Enter 发送 · 点右上角⚙换模型`}
+        <Row justify="between" align="center" gap="xs">
+          <Text
+            size="xs"
+            tone={transientFeedback ? transientFeedbackTone : undefined}
+            muted={!transientFeedback}
+            truncate
+          >
+            {transientFeedback || `${modKey}+Enter 发送 · 点右上角⚙换模型`}
           </Text>
           <Button
             size="xs"
@@ -1143,6 +1366,10 @@ export default function Panel() {
   const isBusy = read(busy)
   const draftValue = read(draft)
   const mode = read(quickMode)
+  const isQuickEditOpen = read(quickEditOpen)
+  const quickDraftValue = read(quickDraft)
+  const isQuickSaving = read(quickSaving)
+  const quickEditNoticeValue = read(quickEditNotice)
   const activeConfirmKey = read(confirmKey)
   const isSettingsOpen = read(settingsOpen)
   const baseUrl = read(cfgBaseUrl)
@@ -1153,7 +1380,10 @@ export default function Panel() {
   const saving = read(cfgSaving)
   const cfgNoticeValue = read(cfgNotice)
   const models = read(cfgModels)
-  const noticeText = read(feedback) || s.notice
+  const transientFeedback = read(feedback)
+  const transientFeedbackTone = read(feedbackTone)
+  const copiedValue = read(copiedText)
+  const workerNotice = s.notice
 
   const quickPrompts =
     Array.isArray(s.quickPrompts) && s.quickPrompts.length > 0
@@ -1172,7 +1402,15 @@ export default function Panel() {
           isBusy,
           activeConfirmKey
         })}
-        {QuickPromptsCard({ quickPrompts, mode, isBusy })}
+        {QuickPromptsCard({
+          quickPrompts,
+          mode,
+          isBusy,
+          isQuickEditOpen,
+          quickDraftValue,
+          isQuickSaving,
+          quickEditNoticeValue
+        })}
         {PinnedCard({ pinned, targetKind: s.targetKind, isBusy })}
       </Stack>
 
@@ -1180,7 +1418,10 @@ export default function Panel() {
         s,
         pinnedSet: new Set(pinned),
         draftValue,
-        noticeText,
+        workerNotice,
+        transientFeedback,
+        transientFeedbackTone,
+        copiedValue,
         isBusy,
         isSettingsOpen,
         baseUrl,
