@@ -2,6 +2,7 @@ import { execFile } from 'node:child_process'
 import { existsSync, readdirSync, statSync } from 'node:fs'
 import { homedir } from 'node:os'
 import { join } from 'node:path'
+import { pathToFileURL } from 'node:url'
 import { promisify } from 'node:util'
 import type { OrcaWorkerApi } from 'orca/worker'
 import { listDshSessionCandidates, parseDshSessionFile, resolveOrcaBotDir } from './dsh-context'
@@ -30,55 +31,54 @@ const POWERTOOLS_PARSER_PATH = join(
 const ORCA_AGY_SESSIONS_DIR = join(resolveOrcaAppDataDir(), 'agy-sessions')
 const PANE_APP_ID_RE = /:([0-9a-fA-F-]{32,36})$/
 const MAX_PARSED_CACHE_ENTRIES = 64
+const WORKSPACE_LIST_TTL_MS = 2000
 
-const NODE_BIN =
-  process.env.NODE_BIN?.trim() ||
-  (process.platform === 'win32'
-    ? 'node'
-    : existsSync('/opt/homebrew/bin/node')
-      ? '/opt/homebrew/bin/node'
-      : existsSync('/usr/local/bin/node')
-        ? '/usr/local/bin/node'
-        : 'node')
+export type ResolvedWorkspaceLocation = {
+  dirPath: string | null
+  workspaceName: string
+  remote: boolean
+}
 
-const AGY_EXTRACT_SCRIPT = `
-import { pathToFileURL } from 'node:url';
-const [, parserFile, convId, appDataDir] = process.argv;
-const mod = await import(pathToFileURL(parserFile).href);
-const data = mod.parseSessionData(convId || '', { includeSessions: false, includeToolDetails: false, appDataDir });
-const cw = data?.contextWindow;
-const out = {
-  modelName: data?.modelName || '',
-  latestResponseModel: data?.latestResponseModel || '',
-  contextWindow: cw ? {
-    usedTokens: cw.usedTokens ?? 0,
-    maxTokens: cw.maxTokens ?? 0,
-    usedPercent: cw.usedPercent ?? null,
-    compactions: cw.compactions ?? 0,
-    models: Array.isArray(cw.models) ? cw.models.map(m => ({
-      shortName: m?.shortName || '',
-      fullName: m?.fullName || '',
-      usedTokens: m?.usedTokens ?? 0,
-      maxTokens: m?.maxTokens ?? 0,
-      usedPercent: m?.usedPercent ?? null
-    })) : [],
-    categories: Array.isArray(cw.categories) ? cw.categories.map(c => ({
-      key: c?.key || '',
-      label: c?.label || '',
-      tokens: c?.tokens ?? 0,
-      tone: c?.tone || ''
-    })) : []
-  } : null,
-  telemetry: data?.telemetry ? {
-    cacheHitPercent: data.telemetry.cacheHitPercent ?? null,
-    lastTtftMs: data.telemetry.lastTtftMs ?? null,
-    avgTtftMs: data.telemetry.avgTtftMs ?? null,
-    turnCount: data.telemetry.turnCount ?? 0,
-    toolCount: data.telemetry.toolCount ?? 0
-  } : null
-};
-process.stdout.write(JSON.stringify(out));
-`.trim()
+type AgyParserModule = {
+  parseSessionData?: (
+    convId: string,
+    options: { includeSessions: boolean; includeToolDetails: boolean; appDataDir: string }
+  ) => Record<string, unknown> | null
+}
+
+let cachedAgyParserPromise: Promise<AgyParserModule | null> | null = null
+
+function fetchWorkspaceListRaw(orca: OrcaWorkerApi) {
+  return orca.host.call('workspace.list')
+}
+type WorkspaceListResult = Awaited<ReturnType<typeof fetchWorkspaceListRaw>>
+let cachedWorkspaceList: { fetchedAt: number; workspaces: WorkspaceListResult['workspaces'] } | null = null
+let workspaceListInFlight: Promise<WorkspaceListResult['workspaces'] | null> | null = null
+
+async function listHostWorkspaces(
+  orca: OrcaWorkerApi
+): Promise<WorkspaceListResult['workspaces']> {
+  if (cachedWorkspaceList && Date.now() - cachedWorkspaceList.fetchedAt <= WORKSPACE_LIST_TTL_MS) {
+    return cachedWorkspaceList.workspaces
+  }
+  if (workspaceListInFlight) {
+    return (await workspaceListInFlight) ?? []
+  }
+  const req = orca.host
+    .call('workspace.list')
+    .then((res) => {
+      const list = res?.workspaces ?? []
+      cachedWorkspaceList = { fetchedAt: Date.now(), workspaces: list }
+      return list
+    })
+    .catch(() => null)
+  workspaceListInFlight = req
+  try {
+    return (await req) ?? []
+  } finally {
+    if (workspaceListInFlight === req) workspaceListInFlight = null
+  }
+}
 
 export type AgentListItem = {
   orcaSessionId?: string | null
@@ -153,7 +153,7 @@ export async function resolveWorkspaceLocation(
     fallbackBranch?: string
     skipWorkspaceListOnCachedDir?: boolean
   }
-): Promise<{ dirPath: string | null; workspaceName: string; remote: boolean }> {
+): Promise<ResolvedWorkspaceLocation> {
   const picked = options?.picked ?? options?.agents?.[0]
   const branch = options?.fallbackBranch?.trim() || ''
   let workspaceName = options?.fallbackName?.trim() || ''
@@ -167,8 +167,7 @@ export async function resolveWorkspaceLocation(
   let dirPath: string | null = hasCachedDir ? cachedDir! : null
   let remote = false
 
-  const wsList = await orca.host.call('workspace.list').catch(() => null)
-  const workspaces = wsList?.workspaces ?? []
+  const workspaces = await listHostWorkspaces(orca)
   const exact = workspaces.find((w) => w.id === targetKey)
 
   if (exact) {
@@ -249,18 +248,21 @@ export async function readWorkspaceGitStatus(
     agents?: AgentListItem[]
     picked?: AgentListItem
     cachedDir?: string | null
+    resolvedLocation?: ResolvedWorkspaceLocation
   }
 ): Promise<{ status: WorkspaceGitStatus; dirPath: string | null; remote: boolean }> {
   let branch = ctx?.branch?.trim() || ''
   const terminalCount = Array.isArray(ctx?.terminals) ? ctx.terminals.length : 0
 
-  const loc = await resolveWorkspaceLocation(orca, targetKey, {
-    picked: options?.picked,
-    agents: options?.agents,
-    cachedDir: options?.cachedDir,
-    fallbackName: ctx?.displayName?.trim() || '',
-    fallbackBranch: branch
-  })
+  const loc =
+    options?.resolvedLocation ??
+    (await resolveWorkspaceLocation(orca, targetKey, {
+      picked: options?.picked,
+      agents: options?.agents,
+      cachedDir: options?.cachedDir,
+      fallbackName: ctx?.displayName?.trim() || '',
+      fallbackBranch: branch
+    }))
 
   let isGit = false
   let dirtyTotal = 0
@@ -333,24 +335,29 @@ export async function readWorkspaceGitStatus(
   }
 }
 
-async function parseAgySessionWithNode(
+async function loadAgyParser(): Promise<AgyParserModule | null> {
+  if (!existsSync(POWERTOOLS_PARSER_PATH)) return null
+  if (!cachedAgyParserPromise) {
+    const parserUrl = pathToFileURL(POWERTOOLS_PARSER_PATH).href
+    cachedAgyParserPromise = (import(parserUrl) as Promise<AgyParserModule>).catch(() => {
+      cachedAgyParserPromise = null
+      return null
+    })
+  }
+  return cachedAgyParserPromise
+}
+
+async function parseAgySessionInProcess(
   convId: string,
   appDataDir: string
 ): Promise<Record<string, unknown> | null> {
-  if (!existsSync(POWERTOOLS_PARSER_PATH)) return null
-  const { stdout } = await execFileAsync(
-    NODE_BIN,
-    [
-      '--input-type=module',
-      '-e',
-      AGY_EXTRACT_SCRIPT,
-      POWERTOOLS_PARSER_PATH,
-      convId,
-      appDataDir
-    ],
-    { timeout: 6000, maxBuffer: 512 * 1024, cwd: homedir(), windowsHide: true }
-  )
-  return JSON.parse(stdout) as Record<string, unknown> | null
+  const mod = await loadAgyParser()
+  if (typeof mod?.parseSessionData !== 'function') return null
+  return mod.parseSessionData(convId || '', {
+    includeSessions: false,
+    includeToolDetails: false,
+    appDataDir
+  })
 }
 
 function resolveAgyAppDataDir(paneKey: string): string | null {
@@ -491,6 +498,7 @@ export async function readConversationContextUsage(
     picked?: AgentListItem
     detectedAgent: string | null
     localDir?: string | null
+    resolvedLocation?: ResolvedWorkspaceLocation
     force?: boolean
     logError: (msg: string) => void
   }
@@ -506,7 +514,7 @@ export async function readConversationContextUsage(
         if (cached) return { usage: cached.usage }
 
         try {
-          const raw = (await parseAgySessionWithNode(latest.convId, appDataDir)) as {
+          const raw = (await parseAgySessionInProcess(latest.convId, appDataDir)) as {
             modelName?: unknown
             latestResponseModel?: unknown
             contextWindow?: {
@@ -606,8 +614,12 @@ export async function readConversationContextUsage(
   let dshPendingEmpty = false
   if (normDetected === 'dsh') {
     try {
-      let localDir = options.localDir ?? null
-      if (!localDir) {
+      let localDir = options.resolvedLocation
+        ? options.resolvedLocation.remote
+          ? null
+          : options.resolvedLocation.dirPath
+        : (options.localDir ?? null)
+      if (!localDir && !options.resolvedLocation) {
         const loc = await resolveWorkspaceLocation(orca, targetKey, {
           picked,
           skipWorkspaceListOnCachedDir: true

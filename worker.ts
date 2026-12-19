@@ -305,21 +305,71 @@ async function execOrcaJson<T>(args: string[], timeoutMs = 8000): Promise<T> {
   return JSON.parse(stdout) as T
 }
 
+const AGENT_LIST_CACHE_TTL_MS = 1500
+const MAX_AGENT_LIST_CACHE_ENTRIES = 32
+const agentListCache = new Map<string, { fetchedAt: number; agents: AgentListItem[] }>()
+const agentListInFlight = new Map<string, Promise<AgentListItem[]>>()
+const agentListGen = new Map<string, number>()
+
+function invalidateAgentListCache(workspaceKey?: string | null): void {
+  if (!workspaceKey) {
+    agentListCache.clear()
+    agentListInFlight.clear()
+    agentListGen.clear()
+    return
+  }
+  const selector = workspaceKey.trim()
+  if (!selector) return
+  agentListGen.set(selector, (agentListGen.get(selector) ?? 0) + 1)
+  agentListCache.delete(selector)
+}
+
 async function listWorkspaceAgents(
   workspaceKey?: string | null,
-  timeoutMs = 5000
+  timeoutMs = 5000,
+  options?: { force?: boolean }
 ): Promise<AgentListItem[]> {
   const selector = workspaceKey?.trim()
   if (!selector) return []
-  try {
-    const resp = await execOrcaJson<{ result?: { agents?: AgentListItem[] } }>(
-      ['agent', 'list', '--worktree', selector],
-      timeoutMs
-    )
-    return resp.result?.agents ?? []
-  } catch {
-    return []
+
+  if (options?.force) {
+    invalidateAgentListCache(selector)
+  } else {
+    const hit = agentListCache.get(selector)
+    if (hit && Date.now() - hit.fetchedAt <= AGENT_LIST_CACHE_TTL_MS) {
+      return hit.agents
+    }
+    const pending = agentListInFlight.get(selector)
+    if (pending) return pending
   }
+
+  const startedGen = agentListGen.get(selector) ?? 0
+  const req = execOrcaJson<{ result?: { agents?: AgentListItem[] } }>(
+    ['agent', 'list', '--worktree', selector],
+    timeoutMs
+  )
+    .then((resp) => {
+      const agents = resp.result?.agents ?? []
+      if ((agentListGen.get(selector) ?? 0) === startedGen) {
+        if (agentListCache.has(selector)) {
+          agentListCache.delete(selector)
+        } else if (agentListCache.size >= MAX_AGENT_LIST_CACHE_ENTRIES) {
+          const oldest = agentListCache.keys().next().value
+          if (oldest !== undefined) agentListCache.delete(oldest)
+        }
+        agentListCache.set(selector, { fetchedAt: Date.now(), agents })
+      }
+      return agents
+    })
+    .catch(() => [])
+    .finally(() => {
+      if (agentListInFlight.get(selector) === req) {
+        agentListInFlight.delete(selector)
+      }
+    })
+
+  agentListInFlight.set(selector, req)
+  return req
 }
 
 function spawnPipeText(cmd: string, args: string[], text: string): Promise<void> {
@@ -564,7 +614,8 @@ async function refreshWorkspaceStatus(
   const ws = getWs(targetKey)
   const prevSessionId = ws.activeSessionId
   const forceContext = Boolean(options?.forceContext)
-  const agents = options?.preloadedAgents ?? (await listWorkspaceAgents(targetKey, 4000))
+  const agents =
+    options?.preloadedAgents ?? (await listWorkspaceAgents(targetKey, 4000, { force: forceContext }))
 
   const picked = options?.pickedApplied
     ? options.preloadedPicked
@@ -586,16 +637,27 @@ async function refreshWorkspaceStatus(
   }
   ws.activeAgent = detectedAgent
 
+  const focusedCtx = targetKey === ctx?.workspaceId ? ctx : null
+  const resolvedLocation = await resolveWorkspaceLocation(orca, targetKey, {
+    picked,
+    agents,
+    cachedDir: ws.localDir,
+    fallbackName: focusedCtx?.displayName?.trim() || '',
+    fallbackBranch: focusedCtx?.branch?.trim() || ''
+  })
+
   const [gitRes, ctxRes] = await Promise.all([
-    readWorkspaceGitStatus(orca, targetKey, targetKey === ctx?.workspaceId ? ctx : null, {
+    readWorkspaceGitStatus(orca, targetKey, focusedCtx, {
       agents,
       picked,
-      cachedDir: ws.localDir
+      cachedDir: ws.localDir,
+      resolvedLocation
     }),
     readConversationContextUsage(orca, targetKey, {
       picked,
       detectedAgent,
-      localDir: ws.localDir,
+      localDir: resolvedLocation.remote ? null : resolvedLocation.dirPath,
+      resolvedLocation,
       force: forceContext,
       logError: (msg) => orca.log(msg)
     })
@@ -984,6 +1046,7 @@ async function dispatchText(
   text: string
 ): Promise<string> {
   const ws = getWs(key)
+  invalidateAgentListCache(key)
   if (target.kind === 'chat') {
     await execOrcaJson(['agent', 'send', `orca_session_id:${target.orcaSessionId}`, text])
     ws.cache = null
@@ -1229,7 +1292,7 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
       ws.manualOverride = null
       ws.dbActiveSessionId = dbActive
 
-      const agents = await listWorkspaceAgents(key, 3000)
+      const agents = await listWorkspaceAgents(key, 3000, { force: true })
       const { picked } = await pickActiveAgent(key, agents, false)
       cancelWorkspaceWork(key)
       syncWorkspaceCacheToSession(key, picked?.orcaSessionId ?? null, picked?.state)
@@ -1305,6 +1368,10 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
 
     const eventKey = payload.workspaceId ?? payload.workspaceListId ?? focusedWorkspaceId ?? 'default'
     const eventSessionId = payload.paneKey.match(CHAT_SESSION_RE)?.[1] ?? null
+    invalidateAgentListCache(eventKey)
+    if (focusedWorkspaceId && focusedWorkspaceId !== eventKey) {
+      invalidateAgentListCache(focusedWorkspaceId)
+    }
 
     if (!matchesFocus) {
       const evWs = getWs(eventKey)
@@ -1514,7 +1581,7 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
     const ws = getWs(actionWorkspaceId)
     if (ws.quasiCompacting) return { ok: false, message: '正在执行准压缩，请稍候' }
 
-    const liveAgents = await listWorkspaceAgents(actionWorkspaceId, 4000)
+    const liveAgents = await listWorkspaceAgents(actionWorkspaceId, 4000, { force: true })
     const { picked: livePicked } = await pickActiveAgent(actionWorkspaceId, liveAgents, true)
     let liveState = livePicked?.state
     let liveAgent = livePicked?.agent ?? null
@@ -1572,7 +1639,7 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
         ws.postActionTimer = null
         if (ws.status !== 'working') return
         void (async () => {
-          const freshAgents = await listWorkspaceAgents(actionWorkspaceId, 3000)
+          const freshAgents = await listWorkspaceAgents(actionWorkspaceId, 3000, { force: true })
           const freshPicked = freshAgents.find((a) => a.orcaSessionId === targetSessionId)
           if (freshPicked && freshPicked.state !== 'working') {
             ws.status = 'idle'
@@ -1781,4 +1848,5 @@ export function deactivate(): void {
   workspaces.clear()
   cacheBySession.clear()
   dshModelBySession.clear()
+  invalidateAgentListCache()
 }

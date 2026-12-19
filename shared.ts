@@ -335,19 +335,41 @@ export function normalizeHttpBaseUrl(
   return { ok: true, url: trimmed.replace(/\/+$/, '') }
 }
 
+function extractErrorCauseDetail(err: unknown, depth = 0): string {
+  if (!err || typeof err !== 'object' || depth > 3) return ''
+  const rec = err as { code?: unknown; errors?: unknown; cause?: unknown; message?: unknown }
+  if (typeof rec.code === 'string' && rec.code.trim()) {
+    return rec.code.trim()
+  }
+  if (Array.isArray(rec.errors)) {
+    const details: string[] = []
+    for (const sub of rec.errors) {
+      const subDetail = extractErrorCauseDetail(sub, depth + 1)
+      if (subDetail && !details.includes(subDetail)) {
+        details.push(subDetail)
+        if (details.length >= 2) break
+      }
+    }
+    if (details.length > 0) return details.join('/')
+  }
+  if (rec.cause && typeof rec.cause === 'object') {
+    const nested = extractErrorCauseDetail(rec.cause, depth + 1)
+    if (nested) return nested
+  }
+  if (depth > 0 && typeof rec.message === 'string' && rec.message.trim()) {
+    return rec.message.trim()
+  }
+  return ''
+}
+
 /**
- * Format network/fetch errors with their underlying cause code when available.
+ * Format network/fetch errors with underlying cause codes or AggregateError details when available.
  */
 export function formatNetworkError(err: unknown): string {
   const msg = err instanceof Error ? err.message : String(err)
-  const cause =
-    err && typeof err === 'object' && 'cause' in err ? (err as { cause?: unknown }).cause : undefined
-  const causeCode =
-    cause && typeof cause === 'object' && 'code' in cause && typeof cause.code === 'string'
-      ? cause.code.trim()
-      : ''
-  if (causeCode && !msg.includes(causeCode)) {
-    return `${msg} (${causeCode})`
+  const detail = extractErrorCauseDetail(err)
+  if (detail && !msg.includes(detail)) {
+    return `${msg} (${detail})`
   }
   return msg
 }
