@@ -42,6 +42,7 @@ Every prediction supports **send / edit-as-draft / copy / pin**. Pinned items li
 - **纯文本容错回退**:模型不按 JSON 输出时,按行容错解析,不再整轮失败。Plain-text fallback: non-JSON model output is parsed line-by-line instead of failing the round.
 - **零位移反馈**:toast / 状态提示不再引起布局跳动。Zero-shift feedback: status toasts no longer cause layout jitter.
 - **性能**:缓存 Agent/工作区查询、AGY 上下文进程内解析。Cached agent/workspace lookups and in-process AGY context parsing.
+- **底部状态栏入口**:任务栏底部常驻「💡 预测」一键直达面板，平时保持精简，在断连或上下文 ≥80% 时自动高亮提示。Persistent "💡 预测" status-bar shortcut opens the panel directly; stays minimal when idle and highlights on disconnect or ≥80% context usage.
 
 ## 核心亮点 Highlights
 

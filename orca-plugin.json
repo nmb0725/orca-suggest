@@ -2,7 +2,7 @@
   "manifestVersion": 2,
   "id": "local-suggest",
   "name": "Local Suggest",
-  "version": "0.2.4",
+  "version": "0.2.5",
   "description": "Predict your next prompt in a right-sidebar panel using a local OpenAI-compatible model.",
   "engines": {
     "orca": ">=1.4.300"
@@ -65,7 +65,21 @@
         "placeholder": "继续|先给方案别改代码|跑测试验证|总结本次改动"
       }
     ],
+    "statusBarItems": [
+      {
+        "id": "suggest",
+        "text": "预测",
+        "icon": "lightbulb",
+        "tone": "neutral",
+        "tooltip": "打开 Local Suggest 预测面板",
+        "command": "suggest.open"
+      }
+    ],
     "commands": [
+      {
+        "id": "suggest.open",
+        "title": "Local Suggest: 打开预测面板"
+      },
       {
         "id": "suggest.apply",
         "title": "Local Suggest: 发送/采纳当前预测"

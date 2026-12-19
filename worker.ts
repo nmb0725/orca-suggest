@@ -3,6 +3,7 @@ import { existsSync, readFileSync } from 'node:fs'
 import { homedir } from 'node:os'
 import { dirname, join } from 'node:path'
 import { setTimeout as delay } from 'node:timers/promises'
+import { fileURLToPath } from 'node:url'
 import { promisify } from 'node:util'
 import type { JsonValue, OrcaWorkerApi, PluginEvents } from 'orca/worker'
 import {
@@ -34,6 +35,7 @@ import {
   type WorkspaceSessionItem,
   type WorkspaceStatus,
   classifyPredictionError,
+  computeStatusBarView,
   createEmptySnapshot,
   formatNetworkError,
   normalizeHttpBaseUrl,
@@ -99,6 +101,10 @@ function resolveOrcaBin(): string {
 }
 
 const ORCA_BIN = resolveOrcaBin()
+const STATUS_BAR_ITEM_ID = 'suggest'
+
+let lastStatusBarKey = ''
+let cachedSelfPluginKey: string | null = null
 
 type Target =
   | { kind: 'chat'; orcaSessionId: string }
@@ -598,11 +604,144 @@ function snapshotFor(key: string | null): PanelSnapshot {
   }
 }
 
+function syncStatusBar(orca: OrcaWorkerApi, snap: PanelSnapshot): void {
+  if (!orca.host.has('statusBar.update')) return
+  const view = computeStatusBarView(snap)
+  const nextKey = `${view.icon}|${view.tone}|${view.text}|${view.tooltip}`
+  if (nextKey === lastStatusBarKey) return
+  lastStatusBarKey = nextKey
+  void orca.host.call('statusBar.update', { id: STATUS_BAR_ITEM_ID, ...view }).catch(() => {
+    if (lastStatusBarKey === nextKey) lastStatusBarKey = ''
+  })
+}
+
+function inferSelfPluginKeyFromPath(): string | null {
+  try {
+    const metaUrl = import.meta?.url
+    if (typeof metaUrl !== 'string' || !metaUrl.startsWith('file://')) return null
+    const filePath = fileURLToPath(metaUrl).replace(/\\/g, '/')
+    const match = filePath.match(/\/plugins\/([^/]+)\/[0-9a-f]{16,}\//i)
+    return match?.[1] || null
+  } catch {
+    return null
+  }
+}
+
+type PluginListEntry = {
+  pluginKey?: unknown
+  status?: unknown
+  isDev?: unknown
+  panels?: Array<{ id?: unknown }>
+}
+
+async function resolveSelfPluginKey(forceRefresh = false): Promise<string> {
+  if (!forceRefresh && cachedSelfPluginKey) return cachedSelfPluginKey
+  const inferred = inferSelfPluginKeyFromPath()
+  if (!forceRefresh && inferred) {
+    cachedSelfPluginKey = inferred
+    return inferred
+  }
+  try {
+    const resp = await execOrcaJson<{ result?: { plugins?: PluginListEntry[] } }>(
+      ['plugin', 'list'],
+      5000
+    )
+    const plugins = resp?.result?.plugins ?? []
+    const matches = plugins.filter((p) => {
+      const key = typeof p.pluginKey === 'string' ? p.pluginKey : ''
+      if (!key) return false
+      return key.endsWith('.local-suggest') || p.panels?.some((panel) => panel?.id === 'suggest')
+    })
+    const preferDev = inferred === null
+    const running = matches.filter((p) => p.status === 'running')
+    const picked =
+      running.find((p) => Boolean(p.isDev) === preferDev) ??
+      running[0] ??
+      matches.find((p) => Boolean(p.isDev) === preferDev) ??
+      matches[0]
+    const resolved =
+      typeof picked?.pluginKey === 'string' && picked.pluginKey
+        ? picked.pluginKey
+        : inferred || 'local.local-suggest'
+    cachedSelfPluginKey = resolved
+    return resolved
+  } catch {
+    const fallback = inferred || 'local.local-suggest'
+    cachedSelfPluginKey = fallback
+    return fallback
+  }
+}
+
+type PluginOpenResult = {
+  ok: boolean
+  errorCode?: string
+  message?: string
+}
+
+function parsePluginOpenOutput(stdout: string, fallbackOk: boolean, fallbackMsg = ''): PluginOpenResult {
+  const trimmed = stdout.trim()
+  if (!trimmed) {
+    return { ok: fallbackOk, message: fallbackMsg }
+  }
+  try {
+    const parsed = JSON.parse(trimmed) as {
+      ok?: unknown
+      code?: unknown
+      message?: unknown
+      error?: { code?: unknown; message?: unknown } | string
+    }
+    const ok = typeof parsed.ok === 'boolean' ? parsed.ok : fallbackOk
+    const errObj = parsed.error && typeof parsed.error === 'object' ? parsed.error : null
+    const errorCode =
+      typeof errObj?.code === 'string'
+        ? errObj.code
+        : typeof parsed.code === 'string'
+          ? parsed.code
+          : undefined
+    const message =
+      typeof errObj?.message === 'string'
+        ? errObj.message
+        : typeof parsed.error === 'string'
+          ? parsed.error
+          : typeof parsed.message === 'string'
+            ? parsed.message
+            : fallbackMsg
+    return { ok, errorCode, message }
+  } catch {
+    return { ok: fallbackOk, message: fallbackMsg }
+  }
+}
+
+async function execOrcaPluginOpen(pluginKey: string): Promise<PluginOpenResult> {
+  try {
+    const { stdout } = await execFileAsync(
+      ORCA_BIN,
+      ['plugin', 'open', pluginKey, '--panel', 'suggest', '--json'],
+      {
+        timeout: 6000,
+        maxBuffer: 512 * 1024,
+        cwd: homedir(),
+        windowsHide: true
+      }
+    )
+    return parsePluginOpenOutput(stdout, true)
+  } catch (err) {
+    const stdout =
+      err && typeof err === 'object' && 'stdout' in err && typeof err.stdout === 'string'
+        ? err.stdout
+        : ''
+    const fallbackMsg = err instanceof Error ? err.message : String(err)
+    return parsePluginOpenOutput(stdout, false, fallbackMsg)
+  }
+}
+
 function broadcastState(orca: OrcaWorkerApi, noticeOverride?: string): void {
   if (focusedWorkspaceId && noticeOverride !== undefined) {
     getWs(focusedWorkspaceId).notice = noticeOverride
   }
-  orca.panels.post('suggest.state', snapshotFor(focusedWorkspaceId))
+  const snap = snapshotFor(focusedWorkspaceId)
+  orca.panels.post('suggest.state', snap)
+  syncStatusBar(orca, snap)
 }
 
 async function refreshWorkspaceStatus(
@@ -1334,6 +1473,7 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
   }
 
   await ensureFocusedWorkspace(orca)
+  syncStatusBar(orca, snapshotFor(focusedWorkspaceId))
   if (focusedWorkspaceId) {
     void refreshWorkspaceStatus(orca, { targetKey: focusedWorkspaceId })
   }
@@ -1863,6 +2003,24 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
     return { ok: true, message: `已复制，可 ${MOD_KEY}+V 粘贴` }
   })
 
+  orca.commands.register('suggest.open', async () => {
+    let pluginKey = await resolveSelfPluginKey(false)
+    let res = await execOrcaPluginOpen(pluginKey)
+    if (!res.ok && (res.errorCode === 'plugin_not_found' || res.errorCode === 'not_found')) {
+      cachedSelfPluginKey = null
+      pluginKey = await resolveSelfPluginKey(true)
+      res = await execOrcaPluginOpen(pluginKey)
+    }
+    if (res.ok) return undefined
+    if (res.errorCode === 'no_workspace') {
+      return '请先打开一个工作区，再打开预测面板'
+    }
+    orca.log(
+      `suggest.open failed (${pluginKey}): ${sanitizeLine(res.errorCode || res.message || 'unknown', 120)}`
+    )
+    return '未能打开预测面板，可在右侧栏点击灯泡图标打开'
+  })
+
   orca.commands.register('suggest.apply', async () => {
     if (!focusedWorkspaceId) return '当前无聚焦工作区'
     const entry = getWs(focusedWorkspaceId).cache
@@ -1908,4 +2066,6 @@ export function deactivate(): void {
   cacheBySession.clear()
   dshModelBySession.clear()
   invalidateAgentListCache()
+  lastStatusBarKey = ''
+  cachedSelfPluginKey = null
 }

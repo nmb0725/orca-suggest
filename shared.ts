@@ -388,3 +388,76 @@ export function classifyPredictionError(err: unknown): Exclude<PredictionErrorKi
   if (MODEL_ERROR_RE.test(detail)) return 'model'
   return 'other'
 }
+
+export type StatusBarView = {
+  text: string
+  icon: 'lightbulb' | 'warning'
+  tone: 'neutral' | 'accent' | 'warning' | 'danger'
+  tooltip: string
+}
+
+/**
+ * Compute the compact dynamic bottom status-bar state from the active panel snapshot.
+ */
+export function computeStatusBarView(snap: PanelSnapshot): StatusBarView {
+  const pct =
+    snap.contextUsage?.available && snap.contextUsage.usedPercent !== null
+      ? Math.round(snap.contextUsage.usedPercent)
+      : null
+  const pctSuffix = pct !== null ? ` · 上下文 ${pct}%` : ''
+
+  if (snap.status === 'error' && (snap.errorKind === 'connection' || snap.errorKind === 'model')) {
+    return {
+      text: snap.errorKind === 'connection' ? '预测 · 断连' : '预测 · 异常',
+      icon: 'warning',
+      tone: 'warning',
+      tooltip: `${snap.notice || '预测模型异常'} — 点击打开面板检查设置`
+    }
+  }
+
+  if (pct !== null && pct >= 80) {
+    const actionHint = snap.contextAction
+      ? `，可点击打开面板执行「${snap.contextAction.label}」`
+      : ''
+    return {
+      text: `预测 · ${pct}%`,
+      icon: 'lightbulb',
+      tone: pct >= 90 ? 'danger' : 'warning',
+      tooltip: `当前会话上下文 ${pct}%${actionHint} — 点击打开预测面板`
+    }
+  }
+
+  if (snap.quasiCompacting) {
+    return {
+      text: '预测 · 压缩中',
+      icon: 'lightbulb',
+      tone: 'accent',
+      tooltip: `${snap.notice || '正在执行准压缩…'} — 点击打开预测面板`
+    }
+  }
+
+  if (snap.status === 'error') {
+    return {
+      text: '预测 · 异常',
+      icon: 'warning',
+      tone: 'warning',
+      tooltip: `${snap.notice || '预测出错'} — 点击打开预测面板`
+    }
+  }
+
+  let tooltip = `Local Suggest 预测面板（${snap.model}${pctSuffix}）— 点击打开`
+  if (snap.status === 'ready' && snap.suggestions.length > 0) {
+    tooltip = `已有 ${snap.suggestions.length} 条下句建议（${snap.model}${pctSuffix}）— 点击打开预测面板`
+  } else if (snap.status === 'loading') {
+    tooltip = `正在用 ${snap.model} 生成下句建议…${pct !== null ? `（上下文 ${pct}%）` : ''} — 点击打开预测面板`
+  } else if (snap.status === 'working') {
+    tooltip = `AI 正在回复，结束后自动预测${pctSuffix} — 点击打开预测面板`
+  }
+
+  return {
+    text: '预测',
+    icon: 'lightbulb',
+    tone: 'neutral',
+    tooltip
+  }
+}
