@@ -22,14 +22,21 @@ import { resolveActiveSessionIdForWorktree, watchActiveTabChanges } from './orca
 import {
   type ContextAction,
   type ConversationContextUsage,
+  DEFAULT_BASE_URL,
   DEFAULT_MODEL,
   DEFAULT_QUICK_PROMPTS,
+  type ModelSettingsInfo,
   type PanelSnapshot,
+  type PredictionErrorKind,
   type PredictionStats,
+  type TestConnectionResult,
   type WorkspaceGitStatus,
   type WorkspaceSessionItem,
   type WorkspaceStatus,
+  classifyPredictionError,
   createEmptySnapshot,
+  formatNetworkError,
+  normalizeHttpBaseUrl,
   parseSuggestionsFromContent,
   sanitizeLine,
   toNonNegInt
@@ -37,7 +44,6 @@ import {
 
 const execFileAsync = promisify(execFile)
 
-const DEFAULT_BASE_URL = 'http://127.0.0.1:8000/v1'
 const DEBOUNCE_MS = 350
 const RETRY_EMPTY_CTX_MS = 1200
 const REQUEST_TIMEOUT_MS = 8000
@@ -121,11 +127,13 @@ type PluginConfig = {
   baseUrl: string
   model: string
   apiKey: string
+  configuredApiKey: string
   quickPrompts: string[]
 }
 
 type WorkspaceState = {
   status: WorkspaceStatus
+  errorKind: PredictionErrorKind
   notice: string
   cache: CachedEntry | null
   gitStatus: WorkspaceGitStatus | null
@@ -155,6 +163,7 @@ const config: PluginConfig = {
   baseUrl: DEFAULT_BASE_URL,
   model: DEFAULT_MODEL,
   apiKey: resolveApiKey(''),
+  configuredApiKey: '',
   quickPrompts: [...DEFAULT_QUICK_PROMPTS]
 }
 
@@ -167,6 +176,7 @@ function getWs(key: string): WorkspaceState {
   if (!ws) {
     ws = {
       status: 'idle',
+      errorKind: null,
       notice: '',
       cache: null,
       gitStatus: null,
@@ -277,9 +287,10 @@ function applySettings(raw: Record<string, JsonValue> | null | undefined): void 
       : DEFAULT_BASE_URL
   const model =
     typeof raw?.model === 'string' && raw.model.trim() ? raw.model.trim() : DEFAULT_MODEL
-  const configuredKey = typeof raw?.apiKey === 'string' ? raw.apiKey : ''
+  const configuredKey = typeof raw?.apiKey === 'string' ? raw.apiKey.trim() : ''
   config.baseUrl = baseUrl
   config.model = model
+  config.configuredApiKey = configuredKey
   config.apiKey = resolveApiKey(configuredKey)
   config.quickPrompts = parseQuickPrompts(raw?.quickPrompts)
 }
@@ -404,6 +415,7 @@ function syncWorkspaceCacheToSession(
   const cached = sessionId ? cacheBySession.get(sessionId) ?? null : null
   ws.cache = cached
   ws.status = liveState === 'working' ? 'working' : cached ? 'ready' : 'idle'
+  ws.errorKind = null
 }
 
 function clearPostActionTimer(ws: WorkspaceState): void {
@@ -482,13 +494,22 @@ async function pickActiveAgent(
 }
 
 function snapshotFor(key: string | null): PanelSnapshot {
-  if (!key) return { ...createEmptySnapshot(config.model, config.quickPrompts), modKey: MOD_KEY }
+  if (!key) {
+    return {
+      ...createEmptySnapshot(config.model, config.quickPrompts),
+      modKey: MOD_KEY,
+      baseUrl: config.baseUrl,
+      errorKind: null
+    }
+  }
   const ws = workspaces.get(key)
   if (!ws) {
     return {
       ...createEmptySnapshot(config.model, config.quickPrompts),
       workspaceKey: key,
-      modKey: MOD_KEY
+      modKey: MOD_KEY,
+      baseUrl: config.baseUrl,
+      errorKind: null
     }
   }
   const status = ws.status ?? (ws.cache?.suggestions.length ? 'ready' : 'idle')
@@ -510,7 +531,9 @@ function snapshotFor(key: string | null): PanelSnapshot {
     handoffDraft: ws.handoffDraft,
     sessions: ws.sessions,
     activeSessionId: ws.activeSessionId,
-    modKey: MOD_KEY
+    modKey: MOD_KEY,
+    baseUrl: config.baseUrl,
+    errorKind: ws.errorKind
   }
 }
 
@@ -835,6 +858,7 @@ async function runPrediction(
       if (!ctrl.signal.aborted) {
         if (!ws.cache?.suggestions.length) {
           ws.status = 'idle'
+          ws.errorKind = null
           if (key === focusedWorkspaceId) broadcastState(orca, '')
         }
         if (key === focusedWorkspaceId && (!ws.gitStatus || !ws.contextUsage)) {
@@ -849,11 +873,13 @@ async function runPrediction(
     }
     if (!bypassDedupe && ws.cache?.dedupeKey === ctx.dedupeKey) {
       ws.status = 'ready'
+      ws.errorKind = null
       if (key === focusedWorkspaceId) broadcastState(orca, '')
       return false
     }
 
     ws.status = 'loading'
+    ws.errorKind = null
     ws.notice = ''
     if (key === focusedWorkspaceId) broadcastState(orca)
 
@@ -864,6 +890,7 @@ async function runPrediction(
     if (suggestions.length === 0) {
       orca.log('predict empty')
       ws.status = 'error'
+      ws.errorKind = 'model'
       ws.notice = '模型未返回有效候选'
       if (key === focusedWorkspaceId) broadcastState(orca)
       return false
@@ -892,6 +919,7 @@ async function runPrediction(
 
     ws.cache = cacheEntry
     ws.status = 'ready'
+    ws.errorKind = null
     ws.notice = ''
     if (key === focusedWorkspaceId) {
       broadcastState(orca)
@@ -900,15 +928,16 @@ async function runPrediction(
     return true
   } catch (err) {
     if (!ctrl.signal.aborted) {
-      const msg = err instanceof Error ? err.message : String(err)
+      const displayMsg = formatNetworkError(err)
       const stderr =
         err && typeof err === 'object' && 'stderr' in err && typeof err.stderr === 'string'
           ? err.stderr.trim()
           : ''
-      const detail = stderr ? `${msg} (${stderr})` : msg
+      const detail = stderr ? `${displayMsg} (${stderr})` : displayMsg
       orca.log(`predict error: ${sanitizeLine(detail, 160)}`)
       ws.status = 'error'
-      ws.notice = `预测失败: ${sanitizeLine(msg, 60)}`
+      ws.errorKind = classifyPredictionError(err)
+      ws.notice = `预测失败: ${sanitizeLine(displayMsg, 60)}`
       if (key === focusedWorkspaceId) broadcastState(orca)
     }
     return false
@@ -933,12 +962,14 @@ async function refreshActiveWorkspace(
   })
   if (res.state === 'working') {
     ws.status = 'working'
+    ws.errorKind = null
     ws.notice = ''
     if (key === focusedWorkspaceId) broadcastState(orca)
     return false
   }
   if (res.state === 'none') {
     ws.status = 'idle'
+    ws.errorKind = null
     ws.notice = bypassDedupe ? '当前工作区暂无已完成的会话' : ''
     if (key === focusedWorkspaceId) broadcastState(orca)
     return false
@@ -958,6 +989,7 @@ async function dispatchText(
     ws.cache = null
     cacheBySession.delete(target.orcaSessionId)
     ws.status = 'working'
+    ws.errorKind = null
     ws.notice = ''
     if (key === focusedWorkspaceId) broadcastState(orca)
     return '已发送'
@@ -971,6 +1003,7 @@ async function dispatchText(
   ws.cache = null
   if (target.orcaSessionId) cacheBySession.delete(target.orcaSessionId)
   ws.status = 'idle'
+  ws.errorKind = null
   ws.notice = ''
   if (key === focusedWorkspaceId) broadcastState(orca)
   return '已填入终端草稿'
@@ -1033,6 +1066,7 @@ async function runDshQuasiCompaction(
     handoffDraftSeq++
     ws.handoffDraft = { id: handoffDraftSeq, text: handoffPrompt }
     ws.status = 'idle'
+    ws.errorKind = null
     ws.notice = msg
     if (workspaceKey === focusedWorkspaceId) broadcastState(orca)
   }
@@ -1042,6 +1076,7 @@ async function runDshQuasiCompaction(
     ws.cache = null
     cacheBySession.delete(target.orcaSessionId)
     ws.status = 'working'
+    ws.errorKind = null
     setProgress('准压缩 1/3：正在生成交接摘要…')
 
     const sendResp = await execOrcaJson<{
@@ -1158,6 +1193,7 @@ async function runDshQuasiCompaction(
     }
 
     ws.status = 'working'
+    ws.errorKind = null
     ws.notice = modelArg ? `已开启新 DSH 会话接力（${modelArg}）` : '已开启新 DSH 会话接力'
     if (workspaceKey === focusedWorkspaceId) broadcastState(orca)
 
@@ -1172,6 +1208,7 @@ async function runDshQuasiCompaction(
     const msg = err instanceof Error ? err.message : String(err)
     orca.log(`dsh quasi-compact error: ${sanitizeLine(msg, 80)}`)
     ws.status = 'error'
+    ws.errorKind = 'other'
     ws.notice = `准压缩失败: ${sanitizeLine(msg, 60)}`
   } finally {
     ws.quasiCompacting = false
@@ -1277,12 +1314,14 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
         evWs.cache = null
         if (eventSessionId) cacheBySession.delete(eventSessionId)
         evWs.status = 'working'
+        evWs.errorKind = null
         evWs.notice = ''
       } else if (
         (payload.state === 'done' || payload.state === 'waiting' || payload.state === 'blocked') &&
         evWs.status === 'working'
       ) {
         evWs.status = 'idle'
+        evWs.errorKind = null
       }
       return
     }
@@ -1305,6 +1344,7 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
       ws.cache = null
       if (eventSessionId) cacheBySession.delete(eventSessionId)
       ws.status = 'working'
+      ws.errorKind = null
       ws.notice = ''
       if (key === focusedWorkspaceId) broadcastState(orca)
       return
@@ -1536,6 +1576,7 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
           const freshPicked = freshAgents.find((a) => a.orcaSessionId === targetSessionId)
           if (freshPicked && freshPicked.state !== 'working') {
             ws.status = 'idle'
+            ws.errorKind = null
             if (actionWorkspaceId === focusedWorkspaceId) {
               await refreshWorkspaceStatus(orca, {
                 targetKey: actionWorkspaceId,
@@ -1556,6 +1597,137 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
           ? `已发送 ${expected.command}`
           : `已填入终端草稿: ${expected.command}`
     }
+  })
+
+  orca.panels.handle('suggest.getSettings', async (): Promise<ModelSettingsInfo> => {
+    const latest = await orca.settings.get().catch(() => null)
+    if (latest) applySettings(latest)
+    return {
+      baseUrl: config.baseUrl,
+      model: config.model,
+      apiKey: config.configuredApiKey,
+      hasFallbackApiKey: Boolean(!config.configuredApiKey && config.apiKey)
+    }
+  })
+
+  orca.panels.handle('suggest.testConnection', async (input): Promise<TestConnectionResult> => {
+    const rawBaseUrl = readStringField(input, 'baseUrl')
+    const norm = normalizeHttpBaseUrl(rawBaseUrl || config.baseUrl)
+    if (!norm.ok) {
+      return { ok: false, models: [], durationMs: 0, message: norm.error }
+    }
+
+    const rawApiKey =
+      input && typeof input === 'object' && typeof (input as Record<string, unknown>).apiKey === 'string'
+        ? ((input as Record<string, unknown>).apiKey as string).trim()
+        : ''
+    const effectiveKey = resolveApiKey(rawApiKey)
+    const headers: Record<string, string> = {}
+    if (effectiveKey) headers.Authorization = `Bearer ${effectiveKey}`
+
+    const startedAt = Date.now()
+    try {
+      const resp = await fetch(`${norm.url}/models`, {
+        method: 'GET',
+        headers,
+        signal: AbortSignal.timeout(5000)
+      })
+      const durationMs = Math.max(0, Date.now() - startedAt)
+      if (!resp.ok) {
+        return {
+          ok: false,
+          models: [],
+          durationMs,
+          message: `连接失败: HTTP ${resp.status}`
+        }
+      }
+
+      const body = (await resp.json().catch(() => null)) as {
+        data?: Array<{ id?: unknown; model_type?: unknown }>
+      } | null
+      const nonChatTypes = new Set(['embedding', 'audio_stt', 'audio_tts', 'rerank'])
+      const seen = new Set<string>()
+      const chatModels: string[] = []
+      const otherModels: string[] = []
+      for (const entry of body?.data ?? []) {
+        const id = typeof entry?.id === 'string' ? entry.id.trim() : ''
+        if (!id || seen.has(id)) continue
+        seen.add(id)
+        const mType =
+          typeof entry?.model_type === 'string' ? entry.model_type.trim().toLowerCase() : ''
+        if (mType && nonChatTypes.has(mType)) {
+          otherModels.push(id)
+        } else {
+          chatModels.push(id)
+        }
+      }
+      const models = [...chatModels, ...otherModels].slice(0, 12)
+      return {
+        ok: true,
+        models,
+        durationMs,
+        message:
+          models.length > 0
+            ? `连接成功，发现 ${models.length} 个模型`
+            : '连接成功（服务未返回模型列表）'
+      }
+    } catch (err) {
+      const durationMs = Math.max(0, Date.now() - startedAt)
+      return {
+        ok: false,
+        models: [],
+        durationMs,
+        message: `连接失败: ${sanitizeLine(formatNetworkError(err), 80)}`
+      }
+    }
+  })
+
+  orca.panels.handle('suggest.saveSettings', async (input) => {
+    const rawBaseUrl = readStringField(input, 'baseUrl')
+    const norm = normalizeHttpBaseUrl(rawBaseUrl)
+    if (!norm.ok) {
+      return { ok: false, message: norm.error }
+    }
+
+    const model = readStringField(input, 'model') || DEFAULT_MODEL
+    const apiKey =
+      input && typeof input === 'object' && typeof (input as Record<string, unknown>).apiKey === 'string'
+        ? ((input as Record<string, unknown>).apiKey as string).trim()
+        : ''
+    const shouldRetry = !(
+      input &&
+      typeof input === 'object' &&
+      (input as Record<string, unknown>).retry === false
+    )
+
+    try {
+      await orca.settings.set('baseUrl', norm.url)
+      await orca.settings.set('model', model)
+      await orca.settings.set('apiKey', apiKey)
+    } catch (err) {
+      return {
+        ok: false,
+        message: `保存失败: ${sanitizeLine(err instanceof Error ? err.message : String(err), 60)}`
+      }
+    }
+
+    const latest = await orca.settings.get().catch(() => ({}))
+    applySettings({ ...latest, baseUrl: norm.url, model, apiKey })
+
+    const key = await ensureFocusedWorkspace(orca)
+    if (key) {
+      const ws = getWs(key)
+      ws.errorKind = null
+      ws.notice = ''
+      broadcastState(orca)
+      if (shouldRetry) {
+        await refreshActiveWorkspace(orca, true)
+      }
+    } else {
+      broadcastState(orca)
+    }
+
+    return { ok: true, message: '设置已保存', snapshot: snapshotFor(focusedWorkspaceId) }
   })
 
   orca.panels.handle('suggest.copy', async (input) => {

@@ -1,5 +1,21 @@
 export type WorkspaceStatus = 'idle' | 'working' | 'loading' | 'ready' | 'error'
 
+export type PredictionErrorKind = 'connection' | 'model' | 'other' | null
+
+export type ModelSettingsInfo = {
+  baseUrl: string
+  model: string
+  apiKey: string
+  hasFallbackApiKey: boolean
+}
+
+export type TestConnectionResult = {
+  ok: boolean
+  models: string[]
+  durationMs: number
+  message: string
+}
+
 export type PredictionStats = {
   promptTokens: number | null
   completionTokens: number | null
@@ -87,8 +103,11 @@ export type PanelSnapshot = {
   sessions: WorkspaceSessionItem[]
   activeSessionId: string | null
   modKey?: 'Cmd' | 'Ctrl'
+  baseUrl?: string
+  errorKind?: PredictionErrorKind
 }
 
+export const DEFAULT_BASE_URL = 'http://127.0.0.1:8000/v1'
 export const DEFAULT_MODEL = 'qw38'
 export const DEFAULT_QUICK_PROMPTS = ['继续', '先给方案别改代码', '跑测试验证', '总结本次改动']
 
@@ -292,4 +311,58 @@ export function parseSuggestionsFromContent(raw: string): string[] {
   }
 
   return plainItems
+}
+
+/**
+ * Validate and normalize an HTTP(S) OpenAI-compatible API base URL without trailing slashes.
+ */
+export function normalizeHttpBaseUrl(
+  raw: string
+): { ok: true; url: string } | { ok: false; error: string } {
+  const trimmed = raw.trim()
+  if (!trimmed) {
+    return { ok: false, error: '请输入模型接口地址 (Base URL)' }
+  }
+  let parsed: URL
+  try {
+    parsed = new URL(trimmed)
+  } catch {
+    return { ok: false, error: '接口地址格式不正确，请使用 http:// 或 https:// 开头' }
+  }
+  if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
+    return { ok: false, error: '接口地址仅支持 http:// 或 https:// 协议' }
+  }
+  return { ok: true, url: trimmed.replace(/\/+$/, '') }
+}
+
+/**
+ * Format network/fetch errors with their underlying cause code when available.
+ */
+export function formatNetworkError(err: unknown): string {
+  const msg = err instanceof Error ? err.message : String(err)
+  const cause =
+    err && typeof err === 'object' && 'cause' in err ? (err as { cause?: unknown }).cause : undefined
+  const causeCode =
+    cause && typeof cause === 'object' && 'code' in cause && typeof cause.code === 'string'
+      ? cause.code.trim()
+      : ''
+  if (causeCode && !msg.includes(causeCode)) {
+    return `${msg} (${causeCode})`
+  }
+  return msg
+}
+
+const CONNECTION_ERROR_RE =
+  /fetch failed|econnrefused|econnreset|etimedout|enotfound|ehostunreach|enetunreach|und_err_|socket|network|timeout|timed out|invalid url|llm http (?:401|403|404|408|429|5\d\d)/i
+const MODEL_ERROR_RE = /llm http (?:400|422)/i
+
+/**
+ * Classify prediction errors so the panel can surface targeted settings guidance.
+ */
+export function classifyPredictionError(err: unknown): Exclude<PredictionErrorKind, null> {
+  if (err instanceof TypeError) return 'connection'
+  const detail = formatNetworkError(err)
+  if (CONNECTION_ERROR_RE.test(detail)) return 'connection'
+  if (MODEL_ERROR_RE.test(detail)) return 'model'
+  return 'other'
 }

@@ -7,6 +7,7 @@ import {
   EmptyState,
   Heading,
   IconButton,
+  Input,
   KeyValue,
   type OrcaNode,
   plugin,
@@ -24,9 +25,12 @@ import {
 import {
   type ContextAction,
   type ConversationContextUsage,
+  DEFAULT_BASE_URL,
   DEFAULT_QUICK_PROMPTS,
+  type ModelSettingsInfo,
   type PanelSnapshot,
   type PredictionStats,
+  type TestConnectionResult,
   type WorkspaceGitStatus,
   type WorkspaceSessionItem,
   createEmptySnapshot
@@ -38,6 +42,15 @@ const busy = atom(false)
 const feedback = atom('')
 const quickMode = atom<'send' | 'draft'>('send')
 const confirmKey = atom('')
+const settingsOpen = atom(false)
+const cfgBaseUrl = atom(DEFAULT_BASE_URL)
+const cfgModel = atom('')
+const cfgApiKey = atom('')
+const cfgHasFallbackKey = atom(false)
+const cfgTesting = atom(false)
+const cfgSaving = atom(false)
+const cfgNotice = atom<{ text: string; tone: 'success' | 'warning' | 'neutral' } | null>(null)
+const cfgModels = atom<string[]>([])
 
 let feedbackTimer: ReturnType<typeof setTimeout> | null = null
 let confirmTimer: ReturnType<typeof setTimeout> | null = null
@@ -174,6 +187,114 @@ function handleRefresh(): Promise<void> {
     const snap = await plugin.request('suggest.refresh')
     if (isPanelSnapshot(snap)) applyIncomingSnapshot(snap)
   })
+}
+
+function isModelSettingsInfo(val: unknown): val is ModelSettingsInfo {
+  return (
+    typeof val === 'object' &&
+    val !== null &&
+    'baseUrl' in val &&
+    typeof (val as ModelSettingsInfo).baseUrl === 'string' &&
+    'model' in val &&
+    typeof (val as ModelSettingsInfo).model === 'string'
+  )
+}
+
+function isTestConnectionResult(val: unknown): val is TestConnectionResult {
+  return (
+    typeof val === 'object' &&
+    val !== null &&
+    'ok' in val &&
+    typeof (val as TestConnectionResult).ok === 'boolean' &&
+    'models' in val &&
+    Array.isArray((val as TestConnectionResult).models)
+  )
+}
+
+async function loadSettingsIntoForm(fallbackSnap?: PanelSnapshot): Promise<void> {
+  try {
+    const res = await plugin.request('suggest.getSettings')
+    if (isModelSettingsInfo(res)) {
+      set(cfgBaseUrl, res.baseUrl || DEFAULT_BASE_URL)
+      set(cfgModel, res.model || '')
+      set(cfgApiKey, typeof res.apiKey === 'string' ? res.apiKey : '')
+      set(cfgHasFallbackKey, Boolean(res.hasFallbackApiKey))
+      return
+    }
+  } catch {
+    // fall back to current snapshot values
+  }
+  if (fallbackSnap?.baseUrl) set(cfgBaseUrl, fallbackSnap.baseUrl)
+  if (fallbackSnap?.model) set(cfgModel, fallbackSnap.model)
+}
+
+async function handleToggleSettings(forceOpen?: boolean): Promise<void> {
+  const nextOpen = forceOpen ?? !read(settingsOpen)
+  set(settingsOpen, nextOpen)
+  if (nextOpen) {
+    set(cfgNotice, null)
+    set(cfgModels, [])
+    await loadSettingsIntoForm(read(state))
+  }
+}
+
+async function handleTestConnection(): Promise<void> {
+  if (read(cfgTesting) || read(cfgSaving)) return
+  set(cfgTesting, true)
+  set(cfgNotice, { text: '正在测试连接…', tone: 'neutral' })
+  try {
+    const res = await plugin.request('suggest.testConnection', {
+      baseUrl: read(cfgBaseUrl),
+      apiKey: read(cfgApiKey)
+    })
+    if (isTestConnectionResult(res)) {
+      set(cfgModels, res.models)
+      const suffix = res.durationMs > 0 ? ` (${res.durationMs}ms)` : ''
+      set(cfgNotice, {
+        text: `${res.message}${suffix}`,
+        tone: res.ok ? 'success' : 'warning'
+      })
+    } else {
+      set(cfgNotice, { text: '连接测试返回格式异常', tone: 'warning' })
+    }
+  } catch (err) {
+    set(cfgNotice, {
+      text: `连接失败: ${err instanceof Error ? err.message : '未知错误'}`,
+      tone: 'warning'
+    })
+  } finally {
+    set(cfgTesting, false)
+  }
+}
+
+async function handleSaveSettings(retry = true): Promise<void> {
+  if (read(cfgSaving) || read(cfgTesting)) return
+  set(cfgSaving, true)
+  set(cfgNotice, null)
+  try {
+    const res = (await plugin.request('suggest.saveSettings', {
+      baseUrl: read(cfgBaseUrl),
+      model: read(cfgModel),
+      apiKey: read(cfgApiKey),
+      retry
+    })) as { ok?: boolean; message?: string; snapshot?: unknown }
+    if (res?.ok) {
+      if (isPanelSnapshot(res.snapshot)) {
+        applyIncomingSnapshot(res.snapshot)
+      }
+      set(settingsOpen, false)
+      flashFeedback('模型设置已保存')
+    } else {
+      set(cfgNotice, { text: res?.message || '保存失败', tone: 'warning' })
+    }
+  } catch (err) {
+    set(cfgNotice, {
+      text: `保存失败: ${err instanceof Error ? err.message : '未知错误'}`,
+      tone: 'warning'
+    })
+  } finally {
+    set(cfgSaving, false)
+  }
 }
 
 function handleRefreshWorkspace(): Promise<void> {
@@ -681,15 +802,148 @@ function PinnedCard(props: {
   )
 }
 
+function ModelSettingsCard(props: {
+  baseUrl: string
+  model: string
+  apiKey: string
+  hasFallbackKey: boolean
+  testing: boolean
+  saving: boolean
+  notice: { text: string; tone: 'success' | 'warning' | 'neutral' } | null
+  models: string[]
+}): OrcaNode {
+  const { baseUrl, model, apiKey, hasFallbackKey, testing, saving, notice, models } = props
+  const cfgBusy = testing || saving
+  return (
+    <Box border="accent" radius="md" padding="sm" background="card" gap="xs">
+      <Row justify="between" align="center" gap="xs">
+        <Text size="xs" weight="semibold">
+          模型接口设置
+        </Text>
+        <IconButton
+          icon="close"
+          label="关闭设置"
+          size="xs"
+          variant="ghost"
+          disabled={cfgBusy}
+          onPress={() => set(settingsOpen, false)}
+        />
+      </Row>
+      <Input
+        label="接口地址 (Base URL)"
+        value={baseUrl}
+        placeholder="http://127.0.0.1:8000/v1"
+        disabled={cfgBusy}
+        onChange={(v) => set(cfgBaseUrl, v)}
+        onSubmit={() => void handleSaveSettings(true)}
+      />
+      <Input
+        label="模型名 (Model)"
+        value={model}
+        placeholder="qw38"
+        disabled={cfgBusy}
+        onChange={(v) => set(cfgModel, v)}
+        onSubmit={() => void handleSaveSettings(true)}
+      />
+      {models.length > 0 ? (
+        <Stack gap="xs">
+          <Text muted size="xs">
+            点击选择服务端模型：
+          </Text>
+          <Row gap="xs" wrap>
+            {models.slice(0, 10).map((m) => (
+              <Button
+                key={m}
+                size="xs"
+                variant={m === model ? 'solid' : 'outline'}
+                tone={m === model ? 'accent' : 'neutral'}
+                disabled={cfgBusy}
+                onPress={() => set(cfgModel, m)}
+              >
+                {m}
+              </Button>
+            ))}
+          </Row>
+        </Stack>
+      ) : null}
+      <Input
+        label="API Key (可选)"
+        type="password"
+        value={apiKey}
+        placeholder={hasFallbackKey ? '留空将沿用本机 OMLX_API_KEY' : '免鉴权服务（如 Ollama）可留空'}
+        disabled={cfgBusy}
+        onChange={(v) => set(cfgApiKey, v)}
+        onSubmit={() => void handleSaveSettings(true)}
+      />
+      {notice ? (
+        <Text
+          size="xs"
+          tone={notice.tone === 'neutral' ? undefined : notice.tone}
+          muted={notice.tone === 'neutral'}
+        >
+          {notice.text}
+        </Text>
+      ) : null}
+      <Row justify="between" align="center" gap="xs">
+        <Button
+          size="xs"
+          variant="outline"
+          icon="plug"
+          disabled={cfgBusy || !baseUrl.trim()}
+          onPress={() => void handleTestConnection()}
+        >
+          {testing ? '测试中…' : '测试连接'}
+        </Button>
+        <Button
+          size="xs"
+          variant="solid"
+          tone="accent"
+          icon="check"
+          disabled={cfgBusy || !baseUrl.trim()}
+          onPress={() => void handleSaveSettings(true)}
+        >
+          {saving ? '保存中…' : '保存并重试'}
+        </Button>
+      </Row>
+    </Box>
+  )
+}
+
 function PredictionSection(props: {
   s: PanelSnapshot
   pinnedSet: Set<string>
   draftValue: string
   noticeText: string
   isBusy: boolean
+  isSettingsOpen: boolean
+  baseUrl: string
+  model: string
+  apiKey: string
+  hasFallbackKey: boolean
+  testing: boolean
+  saving: boolean
+  cfgNoticeValue: { text: string; tone: 'success' | 'warning' | 'neutral' } | null
+  models: string[]
 }): OrcaNode {
-  const { s, pinnedSet, draftValue, noticeText, isBusy } = props
+  const {
+    s,
+    pinnedSet,
+    draftValue,
+    noticeText,
+    isBusy,
+    isSettingsOpen,
+    baseUrl,
+    model,
+    apiKey,
+    hasFallbackKey,
+    testing,
+    saving,
+    cfgNoticeValue,
+    models
+  } = props
   const modKey = s.modKey ?? 'Ctrl/Cmd'
+  const isConfigError =
+    s.status === 'error' && (s.errorKind === 'connection' || s.errorKind === 'model')
   const statusTone =
     s.status === 'ready' ? 'accent' : s.status === 'error' ? 'warning' : 'neutral'
   const badgeLabel =
@@ -711,15 +965,39 @@ function PredictionSection(props: {
           <Heading level={3}>下一步预测</Heading>
           <Badge tone={statusTone}>{badgeLabel}</Badge>
         </Row>
-        <IconButton
-          icon="refresh"
-          label="重新预测"
-          size="xs"
-          variant="ghost"
-          disabled={isBusy || s.status === 'loading'}
-          onPress={() => void handleRefresh()}
-        />
+        <Row gap="xs" align="center">
+          <IconButton
+            icon="settings"
+            label={isSettingsOpen ? '收起模型设置' : '模型接口设置'}
+            size="xs"
+            variant={isSettingsOpen ? 'solid' : 'ghost'}
+            tone={isSettingsOpen ? 'accent' : isConfigError ? 'warning' : 'neutral'}
+            disabled={isBusy}
+            onPress={() => void handleToggleSettings()}
+          />
+          <IconButton
+            icon="refresh"
+            label="重新预测"
+            size="xs"
+            variant="ghost"
+            disabled={isBusy || s.status === 'loading'}
+            onPress={() => void handleRefresh()}
+          />
+        </Row>
       </Row>
+
+      {isSettingsOpen
+        ? ModelSettingsCard({
+            baseUrl,
+            model,
+            apiKey,
+            hasFallbackKey,
+            testing,
+            saving,
+            notice: cfgNoticeValue,
+            models
+          })
+        : null}
 
       {s.status === 'loading' || s.status === 'working' ? (
         <Box border radius="md" padding="sm" background="card">
@@ -787,7 +1065,7 @@ function PredictionSection(props: {
             </Box>
           ))}
         </Stack>
-      ) : (
+      ) : isConfigError ? null : (
         <EmptyState
           icon="lightbulb"
           title="暂无预测"
@@ -795,7 +1073,30 @@ function PredictionSection(props: {
         />
       )}
 
-      {noticeText ? (
+      {isConfigError ? (
+        <Box border="warning" radius="md" padding="sm" background="card" gap="xs">
+          <Row justify="between" align="center" gap="xs">
+            <Text size="xs" tone="warning">
+              {noticeText || '预测模型连接失败'}
+            </Text>
+            <Button
+              size="xs"
+              variant={isSettingsOpen ? 'outline' : 'solid'}
+              tone="warning"
+              icon="settings"
+              disabled={isBusy}
+              onPress={() => void handleToggleSettings()}
+            >
+              {isSettingsOpen ? '收起设置' : '设置模型'}
+            </Button>
+          </Row>
+          {s.baseUrl ? (
+            <Text muted size="xs">
+              {`当前地址: ${s.baseUrl} · 模型: ${s.model}`}
+            </Text>
+          ) : null}
+        </Box>
+      ) : noticeText ? (
         <Text size="xs" tone={s.status === 'error' ? 'warning' : 'accent'}>
           {noticeText}
         </Text>
@@ -815,7 +1116,7 @@ function PredictionSection(props: {
         />
         <Row justify="between" align="center">
           <Text muted size="xs">
-            {`${modKey}+Enter 发送 · 设置可换模型`}
+            {`${modKey}+Enter 发送 · 点右上角⚙换模型`}
           </Text>
           <Button
             size="xs"
@@ -843,6 +1144,15 @@ export default function Panel() {
   const draftValue = read(draft)
   const mode = read(quickMode)
   const activeConfirmKey = read(confirmKey)
+  const isSettingsOpen = read(settingsOpen)
+  const baseUrl = read(cfgBaseUrl)
+  const model = read(cfgModel)
+  const apiKey = read(cfgApiKey)
+  const hasFallbackKey = read(cfgHasFallbackKey)
+  const testing = read(cfgTesting)
+  const saving = read(cfgSaving)
+  const cfgNoticeValue = read(cfgNotice)
+  const models = read(cfgModels)
   const noticeText = read(feedback) || s.notice
 
   const quickPrompts =
@@ -871,7 +1181,16 @@ export default function Panel() {
         pinnedSet: new Set(pinned),
         draftValue,
         noticeText,
-        isBusy
+        isBusy,
+        isSettingsOpen,
+        baseUrl,
+        model,
+        apiKey,
+        hasFallbackKey,
+        testing,
+        saving,
+        cfgNoticeValue,
+        models
       })}
     </Box>
   )
