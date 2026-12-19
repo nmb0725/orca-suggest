@@ -1,48 +1,97 @@
 # Local Suggest
 
+> 用本地 OpenAI 兼容模型,在右侧面板预测你的下一句回复 —— 并附带按会话的上下文健康仪表盘。
+>
 > Predict your next prompt in a right-sidebar panel using a local OpenAI-compatible model — with a per-session context-health dashboard.
 
 ![Local Suggest](docs/social-preview.png)
 
 Orca 插件:读取当前会话上下文,在右侧面板用**本地 OpenAI 兼容模型**预测你的下一句回复,并附带多会话上下文健康面板(token 用量、压缩建议)。全部推理在本机完成,对话内容不出机器。
 
-## 核心亮点
+An Orca plugin that reads your current session context and **predicts your next reply with a local OpenAI-compatible model** in a right-sidebar panel, alongside a multi-session context-health dashboard (token usage, compaction advice). All inference runs on your own machine — conversations never leave it.
 
-- **输入框意图预测**:按当前对话上下文预测下 3 条回复,支持一键发送 / 填入草稿 / 复制(macOS `⌘⇧.` / `⌘⇧]`,Windows & Linux `Ctrl+Shift+.` / `Ctrl+Shift+]`),支持 JSON 与纯文本按行容错解析,附带备选夹钉住留存。
-- **多会话上下文健康卡片**:按标签页自动追踪各会话 token 用量与健康档位(健康 / 偏高 / 建议压缩 / 即将压缩),支持 AGY `/compact` 与 DSH 准压缩接力。
-- **常用指令内嵌管理**:面板顶部支持切换「点按直发 / 点按填草稿」,点右上角 ⚙ 可直接在面板内增删指令或恢复默认(上限 12 条,同步至 Orca 插件设置)。
-- **面板内嵌模型配置与完全本地推理**:兼容任意 OpenAI 兼容服务(Ollama、LM Studio、OMLX 等);右上角 ⚙ 或连接异常时的「设置模型」按钮可直接在面板内修改地址/模型/Key、一键测试连接并点选服务端可用模型,保存后立即重试。
-- **跨平台支持**:支持 macOS / Windows / Linux(自动定位 Orca CLI、内置 `node:sqlite` 读取活动标签页、UTF-8 剪贴板)。
+## 新功能 What's New(0.2.x)
 
-## 快速开始
+### 面板内嵌模型设置与连接自检 / Inline model settings & connection test
+
+不必离开面板去改设置:点「下一步预测」右上角 ⚙ 展开内嵌表单,直接修改接口地址 / 模型名 / API Key,一键**测试连接**并点选服务端可用模型;当预测失败时,面板会显示「设置模型」引导按钮,保存后立即自动重试。
+
+Never leave the panel to reconfigure: press ⚙ beside "Next prediction" to open an inline form for Base URL / model / API key, run a one-click **connection test**, and pick any model the server offers. When a prediction fails, a "Set up model" button appears right in the panel — save and it retries immediately.
+
+![面板内嵌模型设置](docs/screenshots/model-settings.png)
+
+### 常用指令内嵌管理 / Inline quick-prompt management
+
+「常用指令」卡片右上角 ⚙ 可直接在面板内增删指令(上限 12 条,自动同步到 Orca 插件设置,可一键恢复默认);卡片顶部可在「点按直发 / 点按填草稿」两种模式间切换。
+
+Press ⚙ on the Quick Prompts card to add or remove prompts inside the panel (up to 12, synced to the plugin settings, one click to restore defaults). Toggle the card between "tap to send" and "tap to fill draft" modes.
+
+![常用指令内嵌管理](docs/screenshots/quick-prompts.png)
+
+### 预测卡片增强:草稿编辑、备选夹、快捷采纳 / Richer prediction cards
+
+每条预测支持**发送 / 编辑草稿 / 复制 / 钉住**;钉住后进入「备选夹」长期留存,不会被下一轮预测刷掉。底部草稿框可把预测改两字再发(`Cmd/Ctrl+Enter` 发送)。快捷键:`⌘⇧.` / `⌘⇧]`(macOS)、`Ctrl+Shift+.` / `Ctrl+Shift+]`(Windows & Linux)。
+
+Every prediction supports **send / edit-as-draft / copy / pin**. Pinned items live in a "Shortlist" bin that survives the next prediction round. The draft box lets you tweak a prediction before sending (`Cmd/Ctrl+Enter` to send). Keybindings: `⌘⇧.` / `⌘⇧]` (macOS), `Ctrl+Shift+.` / `Ctrl+Shift+]` (Windows & Linux).
+
+![预测面板全景](docs/screenshots/panel-dark.png)
+
+### 更多可靠性与性能改进 / Reliability & performance
+
+- **Windows / Linux 全兼容**:自动定位 Orca CLI,内置 `node:sqlite` 读取活动标签页(回退 `sqlite3` CLI),UTF-8 剪贴板写入。Full cross-platform support with automatic Orca CLI discovery, built-in `node:sqlite` active-tab reading, and UTF-8 clipboard.
+- **纯文本容错回退**:模型不按 JSON 输出时,按行容错解析,不再整轮失败。Plain-text fallback: non-JSON model output is parsed line-by-line instead of failing the round.
+- **零位移反馈**:toast / 状态提示不再引起布局跳动。Zero-shift feedback: status toasts no longer cause layout jitter.
+- **性能**:缓存 Agent/工作区查询、AGY 上下文进程内解析。Cached agent/workspace lookups and in-process AGY context parsing.
+
+## 核心亮点 Highlights
+
+- **输入框意图预测**:按当前对话上下文预测下 3 条回复,一键发送 / 填入草稿 / 复制,支持 JSON 与纯文本按行容错解析,附带备选夹钉住留存。
+  Predicts your next 3 replies from the current conversation — send, fill-as-draft, or copy in one click, with tolerant JSON / plain-text parsing and a persistent shortlist.
+- **多会话上下文健康卡片**:按标签页自动追踪各会话 token 用量与健康档位(健康 / 偏高 / 建议压缩 / 即将压缩),支持展开「查看上下文组成」分类占用,支持 AGY `/compact` 与 DSH 准压缩接力(生成交接摘要 → 提取 → 开启新会话)。
+  Per-tab context-health cards: token usage and health tiers (healthy / elevated / compact soon / compacting) for every session, an expandable context-composition breakdown, plus AGY `/compact` and the 3-step DSH quasi-compact handoff (summarize → extract → resume in a fresh session).
+- **常用指令内嵌管理**:面板顶部「点按直发 / 点按填草稿」切换,⚙ 内增删指令或恢复默认(上限 12 条,同步至 Orca 插件设置)。
+  Manage quick prompts inside the panel: send/draft toggle, add or remove entries, restore defaults — synced to plugin settings.
+- **完全本地推理**:兼容任意 OpenAI 兼容服务(Ollama、LM Studio、OMLX 等),地址 / 模型 / Key 全部可在面板内修改,推理不出本机。
+  Works with any OpenAI-compatible server (Ollama, LM Studio, OMLX, …); everything is editable in-panel and all inference stays local.
+- **跨平台支持**:macOS / Windows / Linux。Cross-platform: macOS / Windows / Linux.
+
+## 界面一览 Screenshots
+
+| 预测面板全景<br>Main panel | 内嵌模型设置<br>Inline model settings | 常用指令管理<br>Quick-prompt editor |
+| --- | --- | --- |
+| ![主面板](docs/screenshots/panel-dark.png) | ![模型设置](docs/screenshots/model-settings.png) | ![常用指令](docs/screenshots/quick-prompts.png) |
+
+## 快速开始 Quick Start
 
 1. 启动一个本地 OpenAI 兼容服务(如 Ollama 的 `http://127.0.0.1:11434/v1`,或 `http://127.0.0.1:8000/v1` 上的本地推理服务)。
-2. 安装或加载插件(要求 Orca `>=1.4.300`):
+   Start any local OpenAI-compatible server (e.g. Ollama at `http://127.0.0.1:11434/v1`, or a local inference service on `http://127.0.0.1:8000/v1`).
+2. 安装或加载插件(要求 Orca `>=1.4.300`):Install or load the plugin (requires Orca `>=1.4.300`):
 
    ```bash
-   # 从 GitHub 安装并跟踪 main 分支
+   # 从 GitHub 安装并跟踪 main 分支 / Install from GitHub, tracking main
    orca plugin install nmb0725/orca-suggest --ref main
 
-   # 本地开发模式
-   orca plugin dev /path/to/orca-suggest    # 开发模式热重载
-   orca plugin check /path/to/orca-suggest  # 校验 manifest 与面板渲染
+   # 本地开发模式 / Local development mode
+   orca plugin dev /path/to/orca-suggest    # 热重载 / hot reload
+   orca plugin check /path/to/orca-suggest  # 校验 manifest 与面板渲染 / validate manifest & panel render
    ```
 
 3. 打开右侧栏「预测」面板,在 Orca 插件设置里或直接点击面板右上角 **⚙** 配置 `baseUrl` / `model` / `apiKey`(支持一键测试连接并拉取模型列表)即可使用。
+   Open the "Prediction" panel in the right sidebar and configure `baseUrl` / `model` / `apiKey` in the plugin settings or via the panel's **⚙** (with one-click connection test and model list) — you're ready.
 
-## 设置
+## 设置 Settings
 
-| 键 | 说明 | 默认值 |
+| 键 Key | 说明 Description | 默认值 Default |
 | --- | --- | --- |
-| `baseUrl` | OpenAI 兼容接口地址 | `http://127.0.0.1:8000/v1` |
-| `model` | 预测用模型 ID | `qw38` |
-| `apiKey` | 可选;留空时自动读取本机 `OMLX_API_KEY`,免鉴权服务(如 Ollama)留空即可 | 空 |
-| `quickPrompts` | 快捷指令,用 `\|` 或换行分隔(也可直接在面板内管理) | `继续\|先给方案别改代码\|跑测试验证\|总结本次改动` |
+| `baseUrl` | OpenAI 兼容接口地址 / OpenAI-compatible endpoint | `http://127.0.0.1:8000/v1` |
+| `model` | 预测用模型 ID / Model ID used for predictions | `qw38` |
+| `apiKey` | 可选;留空自动读取本机 `OMLX_API_KEY`,免鉴权服务(如 Ollama)留空即可 / Optional; falls back to local `OMLX_API_KEY`; leave empty for auth-free servers (e.g. Ollama) | 空 empty |
+| `quickPrompts` | 快捷指令,用 `\|` 或换行分隔(也可直接在面板内管理) / Quick prompts, separated by `\|` or newlines (also editable in-panel) | `继续\|先给方案别改代码\|跑测试验证\|总结本次改动` |
 
-## 结构
+## 项目结构 Structure
 
-- `worker.ts` — 插件主进程:预测请求、设置读写、连接测试、跨平台 CLI 与剪贴板
-- `panel.tsx` — 侧边栏面板 UI(预测列表、内嵌模型设置、常用指令编辑、会话 tab、上下文健康卡片)
-- `context-readers.ts` / `dsh-context.ts` — 各 Agent(AGY / DSH 等)上下文与 token 用量采集
-- `orca-active-tab.ts` — 活动标签页跟踪(优先 `node:sqlite`,回退 `sqlite3` CLI)
-- `shared.ts` — 共享类型、容错解析与错误分类/校验工具
+- `worker.ts` — 插件主进程:预测请求、设置读写、连接测试、准压缩接力、跨平台 CLI 与剪贴板 / Worker: predictions, settings, connection test, quasi-compact handoff, cross-platform CLI & clipboard
+- `panel.tsx` — 侧边栏面板 UI(预测列表、内嵌模型设置、常用指令编辑、会话 tab、上下文健康卡片) / Sidebar panel UI: prediction cards, inline model settings, quick-prompt editor, session tabs, context-health cards
+- `context-readers.ts` / `dsh-context.ts` — 各 Agent(AGY / DSH 等)上下文与 token 用量采集 / Per-agent (AGY / DSH …) context & token-usage collection
+- `orca-active-tab.ts` — 活动标签页跟踪(优先 `node:sqlite`,回退 `sqlite3` CLI) / Active-tab tracking (`node:sqlite` first, `sqlite3` CLI fallback)
+- `shared.ts` — 共享类型、容错解析与错误分类/校验工具 / Shared types, tolerant parsing, error classification & validation
