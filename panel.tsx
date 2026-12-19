@@ -757,8 +757,8 @@ function ContextCard(props: {
 
           {ctx.models.length > 1 ? (
             <Row justify="between" align="center" gap="xs" wrap>
-              {ctx.models.map((m) => (
-                <Text key={m.shortName} muted size="xs">
+              {ctx.models.map((m, idx) => (
+                <Text key={`${m.shortName}-${idx}`} muted size="xs">
                   {m.usedPercent !== null
                     ? `${m.shortName} ${formatTokens(m.usedTokens)} (${Math.round(m.usedPercent)}%)`
                     : `${m.shortName} ${formatTokens(m.usedTokens)}`}

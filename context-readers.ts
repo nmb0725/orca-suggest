@@ -443,6 +443,76 @@ function formatCompactModelLabel(rawModel: string): string {
   return clean.length <= 16 ? clean : `${clean.slice(0, 15)}…`
 }
 
+/**
+ * Deduplicate AGY per-role context snapshots that collapse to the same compact model label.
+ * Prefers the active (`isCurrent`) entry, otherwise the higher window usage, without summing.
+ */
+export function mergeContextModels(rawModels: unknown[]): ContextModelItem[] {
+  const merged = new Map<string, ContextModelItem & { isCurrent: boolean }>()
+
+  for (const raw of rawModels) {
+    if (!raw || typeof raw !== 'object') continue
+    const m = raw as Record<string, unknown>
+    const mUsed = toNonNegInt(m.usedTokens) ?? 0
+    if (mUsed <= 0) continue
+
+    const mMax = toNonNegInt(m.maxTokens) ?? 0
+    const mPctRaw = toFiniteNumber(m.usedPercent)
+    const mPct =
+      mPctRaw !== null
+        ? Math.round(mPctRaw * 10) / 10
+        : mMax > 0
+          ? Math.round((mUsed / mMax) * 1000) / 10
+          : null
+    const nameRaw =
+      typeof m.shortName === 'string' && m.shortName.trim()
+        ? m.shortName
+        : typeof m.fullName === 'string' && m.fullName.trim()
+          ? m.fullName
+          : 'Model'
+    const shortName = formatCompactModelLabel(nameRaw) || 'Model'
+    const next = {
+      shortName,
+      usedTokens: mUsed,
+      maxTokens: mMax,
+      usedPercent: mPct,
+      isCurrent: m.isCurrent === true
+    }
+
+    const key = shortName.toLowerCase()
+    const prev = merged.get(key)
+    if (!prev) {
+      merged.set(key, next)
+      continue
+    }
+
+    const chooseNext =
+      next.isCurrent && !prev.isCurrent
+        ? true
+        : !next.isCurrent && prev.isCurrent
+          ? false
+          : next.usedTokens > prev.usedTokens
+    const winner = chooseNext ? next : prev
+    const other = chooseNext ? prev : next
+    const maxTokens = winner.maxTokens > 0 ? winner.maxTokens : other.maxTokens
+    const usedPercent =
+      winner.usedPercent !== null && winner.maxTokens === maxTokens
+        ? winner.usedPercent
+        : maxTokens > 0
+          ? Math.round((winner.usedTokens / maxTokens) * 1000) / 10
+          : other.usedPercent
+    merged.set(key, {
+      shortName: winner.shortName,
+      usedTokens: winner.usedTokens,
+      maxTokens,
+      usedPercent,
+      isCurrent: prev.isCurrent || next.isCurrent
+    })
+  }
+
+  return [...merged.values()].map(({ isCurrent: _isCurrent, ...item }) => item)
+}
+
 function aggregateCategories(rawCats: unknown[], maxTokens: number): ContextCategoryItem[] {
   const bucketOrder = ['对话消息', '工具与 MCP', '系统与规则', '技能与子代理', '其他', '剩余空间'] as const
   const totals = new Map<string, number>()
@@ -548,32 +618,7 @@ export async function readConversationContextUsage(
             const tel = raw?.telemetry
 
             const models: ContextModelItem[] = Array.isArray(cw.models)
-              ? cw.models
-                  .filter((m): m is Record<string, unknown> => Boolean(m && typeof m === 'object'))
-                  .map((m) => {
-                    const mUsed = toNonNegInt(m.usedTokens) ?? 0
-                    const mMax = toNonNegInt(m.maxTokens) ?? 0
-                    const mPctRaw = toFiniteNumber(m.usedPercent)
-                    const mPct =
-                      mPctRaw !== null
-                        ? Math.round(mPctRaw * 10) / 10
-                        : mMax > 0
-                          ? Math.round((mUsed / mMax) * 1000) / 10
-                          : null
-                    const nameRaw =
-                      typeof m.shortName === 'string' && m.shortName.trim()
-                        ? m.shortName
-                        : typeof m.fullName === 'string'
-                          ? m.fullName
-                          : 'Model'
-                    return {
-                      shortName: formatCompactModelLabel(nameRaw),
-                      usedTokens: mUsed,
-                      maxTokens: mMax,
-                      usedPercent: mPct
-                    }
-                  })
-                  .filter((m) => m.usedTokens > 0)
+              ? mergeContextModels(cw.models)
               : []
 
             const modelRaw =
