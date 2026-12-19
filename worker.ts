@@ -175,7 +175,12 @@ const config: PluginConfig = {
 
 const workspaces = new Map<string, WorkspaceState>()
 const cacheBySession = new Map<string, CachedEntry>()
+const emptyDedupeByTarget = new Map<string, string>()
 const dshModelBySession = new Map<string, DshModelRef>()
+
+function targetCacheKey(target: Target): string {
+  return target.orcaSessionId ?? target.terminalId
+}
 
 function getWs(key: string): WorkspaceState {
   let ws = workspaces.get(key)
@@ -294,6 +299,9 @@ function applySettings(raw: Record<string, JsonValue> | null | undefined): void 
   const model =
     typeof raw?.model === 'string' && raw.model.trim() ? raw.model.trim() : DEFAULT_MODEL
   const configuredKey = typeof raw?.apiKey === 'string' ? raw.apiKey.trim() : ''
+  if (config.baseUrl !== baseUrl || config.model !== model) {
+    emptyDedupeByTarget.clear()
+  }
   config.baseUrl = baseUrl
   config.model = model
   config.configuredApiKey = configuredKey
@@ -1003,7 +1011,7 @@ async function fetchSuggestions(
     body: JSON.stringify({
       model: config.model,
       temperature: 0.25,
-      max_tokens: 240,
+      max_tokens: 300,
       chat_template_kwargs: { enable_thinking: false },
       messages: [
         {
@@ -1011,7 +1019,10 @@ async function fetchSuggestions(
           content:
             '你是用户本人，请根据近期对话预测用户最可能发的下3条简短中文回复。要求：每条6-35字，贴合口语指令；3条分别覆盖「顺势推进/确认」「追问或检查边界」「验证/换方向」，若助手给出选项则直接生成对应选择指令。严格只输出JSON：{"suggestions":["...","...","..."]}，不要任何解释文字。'
         },
-        { role: 'user', content: conversationText }
+        {
+          role: 'user',
+          content: `${conversationText}\n\n请基于以上对话，直接输出 JSON：{"suggestions":["...","...","..."]}`
+        }
       ]
     })
   })
@@ -1059,12 +1070,21 @@ async function runPrediction(
   ws.inFlight = ctrl
 
   try {
-    let ctx = await readConversationContext(orca, target)
-    if (!ctx && allowRetry && !ctrl.signal.aborted) {
-      await delay(RETRY_EMPTY_CTX_MS, undefined, { signal: ctrl.signal }).catch(() => {})
-      if (!ctrl.signal.aborted) {
-        ctx = await readConversationContext(orca, target)
+    let ctx: Awaited<ReturnType<typeof readConversationContext>> = null
+    try {
+      ctx = await readConversationContext(orca, target)
+      if (!ctx && allowRetry && !ctrl.signal.aborted) {
+        await delay(RETRY_EMPTY_CTX_MS, undefined, { signal: ctrl.signal }).catch(() => {})
+        if (!ctrl.signal.aborted) {
+          ctx = await readConversationContext(orca, target)
+        }
       }
+    } catch (readErr) {
+      if (!ctrl.signal.aborted) {
+        const msg = readErr instanceof Error ? readErr.message : String(readErr)
+        orca.log(`read context error (silent): ${sanitizeLine(msg, 120)}`)
+      }
+      ctx = null
     }
     if (!ctx || ctrl.signal.aborted) {
       if (!ctrl.signal.aborted) {
@@ -1083,8 +1103,15 @@ async function runPrediction(
     if (target.orcaSessionId && ws.activeSessionId && ws.activeSessionId !== target.orcaSessionId) {
       return false
     }
+    const tKey = targetCacheKey(target)
     if (!bypassDedupe && ws.cache?.dedupeKey === ctx.dedupeKey) {
       ws.status = 'ready'
+      ws.errorKind = null
+      if (key === focusedWorkspaceId) broadcastState(orca, '')
+      return false
+    }
+    if (!bypassDedupe && emptyDedupeByTarget.get(tKey) === ctx.dedupeKey) {
+      ws.status = ws.cache?.suggestions.length ? 'ready' : 'idle'
       ws.errorKind = null
       if (key === focusedWorkspaceId) broadcastState(orca, '')
       return false
@@ -1100,13 +1127,21 @@ async function runPrediction(
     if (ctrl.signal.aborted) return false
 
     if (suggestions.length === 0) {
-      orca.log('predict empty')
-      ws.status = 'error'
-      ws.errorKind = 'model'
-      ws.notice = '模型未返回有效候选'
+      orca.log('predict empty (silent)')
+      emptyDedupeByTarget.set(tKey, ctx.dedupeKey)
+      if (ws.cache && ws.cache.dedupeKey !== ctx.dedupeKey) {
+        if (target.orcaSessionId && cacheBySession.get(target.orcaSessionId) === ws.cache) {
+          cacheBySession.delete(target.orcaSessionId)
+        }
+        ws.cache = null
+      }
+      ws.status = ws.cache?.suggestions.length ? 'ready' : 'idle'
+      ws.errorKind = null
+      ws.notice = ''
       if (key === focusedWorkspaceId) broadcastState(orca)
       return false
     }
+    emptyDedupeByTarget.delete(tKey)
 
     const cacheEntry: CachedEntry = {
       target,
@@ -1197,6 +1232,7 @@ async function dispatchText(
 ): Promise<string> {
   const ws = getWs(key)
   invalidateAgentListCache(key)
+  emptyDedupeByTarget.delete(targetCacheKey(target))
   if (target.kind === 'chat') {
     await execOrcaJson(['agent', 'send', `orca_session_id:${target.orcaSessionId}`, text])
     ws.cache = null
@@ -1288,6 +1324,7 @@ async function runDshQuasiCompaction(
     cancelWorkspaceWork(workspaceKey)
     ws.cache = null
     cacheBySession.delete(target.orcaSessionId)
+    emptyDedupeByTarget.delete(targetCacheKey(target))
     ws.status = 'working'
     ws.errorKind = null
     setProgress('准压缩 1/3：正在生成交接摘要…')
@@ -2064,6 +2101,7 @@ export function deactivate(): void {
   }
   workspaces.clear()
   cacheBySession.clear()
+  emptyDedupeByTarget.clear()
   dshModelBySession.clear()
   invalidateAgentListCache()
   lastStatusBarKey = ''
