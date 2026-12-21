@@ -375,6 +375,8 @@ function findLatestAgyConversation(appDataDir: string): { convId: string; stamp:
       if (!convId) continue
       try {
         const st = statSync(join(convDir, entry))
+        // Opening a DB can create an empty WAL without changing the conversation.
+        if (suffix === '.db-wal' && st.size === 0) continue
         const prev = byId.get(convId)
         if (!prev) {
           byId.set(convId, { maxMtimeMs: st.mtimeMs, sumSize: st.size })
@@ -401,10 +403,16 @@ function findLatestAgyConversation(appDataDir: string): { convId: string; stamp:
     }
   }
   if (!bestId) return null
-  return {
-    convId: bestId,
-    stamp: `${bestId}:${Math.round(bestMtime)}:${bestSize}`
+  let stamp = `${bestId}:${Math.round(bestMtime)}:${bestSize}`
+  // Turn and tool counts can change before SQLite receives the next write.
+  try {
+    const path = join(appDataDir, 'brain', bestId, '.system_generated', 'logs', 'transcript.jsonl')
+    const transcript = statSync(path, { throwIfNoEntry: false })
+    if (transcript) stamp += `:${transcript.mtimeMs}:${transcript.size}`
+  } catch {
+    // Keep the database stamp if the transcript is inaccessible.
   }
+  return { convId: bestId, stamp }
 }
 
 function formatCompactModelLabel(rawModel: string): string {
