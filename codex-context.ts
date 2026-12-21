@@ -3,7 +3,7 @@ import { homedir } from 'node:os'
 import { isAbsolute, join, relative } from 'node:path'
 import { createInterface } from 'node:readline'
 import { queryReadonlyRows, resolveOrcaAppDataDir } from './orca-active-tab'
-import { type ContextCategoryItem, createEmptyContextUsage, roundPercent, toNonNegInt, toPosInt } from './shared'
+import { createEmptyContextUsage, estimateInput, requestUsage, roundPercent, toNonNegInt, toPosInt } from './shared'
 
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i
 
@@ -88,26 +88,6 @@ function textBytes(content: unknown): number {
 
 function inputWeights() {
   return { 系统提示词: 0, 用户消息: 0, 工具结果: 0, 其他输入: 0 }
-}
-
-// UTF-8 lengths are relative weights. Leave room for unlogged inputs when
-// visible text accounts for only a small part of the reported token count.
-function estimateInput(weights: ReturnType<typeof inputWeights>, prompt: number) {
-  const bytes = Object.values(weights).reduce((sum, n) => sum + n, 0)
-  if (!bytes || !prompt) return
-  const denominator = Math.max(bytes, prompt * 4)
-  const adjusted = { ...weights, 其他输入: weights.其他输入 + denominator - bytes }
-  const items: ContextCategoryItem[] = []
-  let cumulative = 0
-  let assigned = 0
-  for (const [label, weight] of Object.entries(adjusted)) {
-    cumulative += weight
-    const end = Math.round(prompt * cumulative / denominator)
-    const tokens = end - assigned
-    if (tokens) items.push({ label, tokens, percent: tokens / prompt * 100 })
-    assigned = end
-  }
-  return items
 }
 
 export async function parseCodexRollout(path: string) {
@@ -251,7 +231,6 @@ export async function parseCodexRollout(path: string) {
       usage.available = true
       usage.usedTokens = total
       usage.maxTokens = windowSize
-      usage.cacheHitPercent = prompt && cached !== null ? cached / prompt * 100 : null
     }
   } finally {
     input.destroy()
@@ -260,17 +239,10 @@ export async function parseCodexRollout(path: string) {
   const { usedTokens, maxTokens } = usage
   usage.usedPercent = maxTokens ? roundPercent(usedTokens / maxTokens * 100) : null
   usage.freeTokens = maxTokens ? Math.max(0, maxTokens - usedTokens) : null
-  if (promptTokens + output === usedTokens) {
-    const items: [string, number][] = cached === null
-      ? [['本次输入', promptTokens]]
-      : [['缓存输入', cached], ['未缓存输入', promptTokens - cached]]
-    items.push(['本次输出', output])
-    for (const [label, tokens] of items) {
-      if (tokens) usage.categories.push({ label, tokens, percent: tokens / usedTokens * 100 })
-    }
-  }
+  Object.assign(usage, requestUsage(promptTokens, cached, output, usedTokens))
   usage.unavailableReason = ''
-  usage.estimatedInput = estimateInput(latestInput, promptTokens)
+  // Use relative UTF-8 lengths and reserve unlogged input at four bytes per token.
+  usage.estimatedInput = estimateInput(latestInput, promptTokens, promptTokens * 4)
   usage.turnCount = starts || userMessages
   return usage
 }

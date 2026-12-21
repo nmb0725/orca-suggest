@@ -66,7 +66,9 @@ export type ConversationContextUsage = {
   toolCount: number
   compactions: number
   models: ContextModelItem[]
+  /** Latest request, as a share of input plus output. */
   categories: ContextCategoryItem[]
+  /** Relative shares of input alone, excluding free window space. */
   estimatedInput?: ContextCategoryItem[]
   threadId?: string
   unavailableReason: string
@@ -393,6 +395,57 @@ export function classifyPredictionError(err: unknown): Exclude<PredictionErrorKi
 
 export function roundPercent(percent: number): number {
   return Math.round(percent * 10) / 10
+}
+
+// Input includes cache reads and writes. Never infer a zero cache hit from a missing field.
+export function requestUsage(
+  input: number,
+  cached: number | null,
+  output: number | null,
+  reportedTotal: number | null = null,
+  written = 0
+) {
+  const categories: ContextCategoryItem[] = []
+  const total = input + (output ?? 0)
+  const hit = cached !== null && cached + written <= input ? cached : null
+  const cacheHitPercent = input > 0 && hit !== null ? hit / input * 100 : null
+  if (output !== null && (reportedTotal === null || reportedTotal === total)) {
+    const add = (label: string, tokens: number) => {
+      if (tokens > 0) categories.push({ label, tokens, percent: tokens / total * 100 })
+    }
+    if (hit === null) add('本次输入', input)
+    else {
+      add('缓存输入', hit)
+      add('缓存写入', written)
+      add('未缓存输入', input - hit - written)
+    }
+    add('本次输出', output)
+  }
+  return { categories, cacheHitPercent }
+}
+
+// Round cumulative boundaries so the estimates always add up to the input count.
+export function estimateInput(weights: Record<string, number>, input: number, minimumWeight = 0) {
+  const entries = Object.entries(weights)
+  const sum = entries.reduce((n, [, weight]) => n + weight, 0)
+  const items: ContextCategoryItem[] = []
+  if (!sum || !input) return items
+  if (minimumWeight > sum) {
+    const other = entries.find(([label]) => label === '其他输入')
+    if (other) other[1] += minimumWeight - sum
+    else entries.push(['其他输入', minimumWeight - sum])
+  }
+  const denominator = Math.max(sum, minimumWeight)
+  let cumulative = 0
+  let assigned = 0
+  for (const [label, weight] of entries) {
+    cumulative += weight
+    const end = Math.round(input * cumulative / denominator)
+    const tokens = end - assigned
+    if (tokens) items.push({ label, tokens, percent: tokens / input * 100 })
+    assigned = end
+  }
+  return items
 }
 
 export function getContextHealth(

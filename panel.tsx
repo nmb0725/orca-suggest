@@ -574,7 +574,7 @@ function formatTokens(n: number): string {
 
 function formatTelemetryLine(ctx: ConversationContextUsage): string {
   const parts: string[] = []
-  if (ctx.cacheHitPercent !== null) parts.push(`缓存 ${Math.round(ctx.cacheHitPercent)}%`)
+  if (ctx.cacheHitPercent !== null) parts.push(`缓存命中 ${Math.round(ctx.cacheHitPercent)}%`)
   if (ctx.lastTtftMs !== null) parts.push(`首字 ${formatDuration(ctx.lastTtftMs)}`)
   if (ctx.turnCount > 0) parts.push(`${ctx.turnCount}轮`)
   if (ctx.toolCount > 0) parts.push(`${ctx.toolCount}工具`)
@@ -762,7 +762,9 @@ function ContextCard(props: {
               ) : null}
               {ctx.categories.length ? (
                 <KeyValue
-                  label={ctx.source === 'codex' ? '本次用量（占已用比例）' : '上下文分类占用'}
+                  label={ctx.estimatedInput || ctx.source === 'codex'
+                    ? '本次请求用量（占输入与输出总量）'
+                    : '上下文分类占用'}
                   items={categoryRows(ctx.categories)}
                 />
               ) : null}

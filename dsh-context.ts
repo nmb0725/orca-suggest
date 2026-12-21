@@ -3,7 +3,15 @@ import { existsSync, readdirSync, readFileSync, realpathSync, statSync } from 'n
 import { homedir } from 'node:os'
 import { join } from 'node:path'
 import * as zlib from 'node:zlib'
-import { type ContextCategoryItem, toFiniteNumber, toNonNegNum, toPosInt } from './shared'
+import {
+  type ContextCategoryItem,
+  estimateInput,
+  requestUsage,
+  toFiniteNumber,
+  toNonNegInt,
+  toNonNegNum,
+  toPosInt
+} from './shared'
 
 const DSH_SESSIONS_DIR = join(process.env.DSH_HOME?.trim() || join(homedir(), '.dsh'), 'sessions')
 const ORCA_BOTS_DIR = join(homedir(), '.orca', 'bots')
@@ -57,6 +65,7 @@ export type DshParsedContext = {
   toolCount: number
   compactions: number
   categories: DshContextCategoryItem[]
+  estimatedInput: DshContextCategoryItem[]
 }
 
 export type DshSessionCandidate = {
@@ -411,7 +420,7 @@ export function formatDshModelLabel(provider: string, model: string): string {
 
 function estimateContentTokens(content: unknown): number {
   if (content === null || content === undefined) return 0
-  if (typeof content === 'string') return Math.max(0, Math.floor(content.length / 4))
+  if (typeof content === 'string') return content.length / 4
   if (Array.isArray(content)) {
     let chars = 0
     for (const item of content) {
@@ -429,7 +438,7 @@ function estimateContentTokens(content: unknown): number {
         chars += item.length
       }
     }
-    return Math.max(0, Math.floor(chars / 4))
+    return chars / 4
   }
   if (typeof content === 'object') {
     const rec = content as Record<string, unknown>
@@ -437,15 +446,15 @@ function estimateContentTokens(content: unknown): number {
       return estimateContentTokens(rec.content)
     }
     if (typeof rec.text === 'string') {
-      return Math.max(0, Math.floor(rec.text.length / 4))
+      return rec.text.length / 4
     }
-    return Math.max(0, Math.floor(JSON.stringify(content).length / 4))
+    return JSON.stringify(content).length / 4
   }
-  return Math.max(0, Math.floor(String(content).length / 4))
+  return String(content).length / 4
 }
 
 /**
- * Parse decoded DSH JSONL event text into occupancy telemetry and 4-bucket breakdown.
+ * Parse decoded DSH JSONL event text into occupancy telemetry and latest request usage.
  */
 export function parseDshJsonlContent(text: string): {
   isSubagent: boolean
@@ -456,11 +465,9 @@ export function parseDshJsonlContent(text: string): {
   let model = ''
   let usedTokens = 0
   let maxTokens = 0
-  let toolsDefTokens = 0
-  let systemTokens = 0
-  let messageTokens = 0
-  let toolOutputTokens = 0
-  let cacheHitPercent: number | null = null
+  const weights = { 系统提示词: 0, 用户消息: 0, 历史回复: 0, 工具结果: 0, 工具定义: 0, 压缩摘要: 0 }
+  const latestInput = { ...weights }
+  let latestUsage: Record<string, unknown> | null = null
   let lastTtftMs: number | null = null
   let turnCount = 0
   let toolCount = 0
@@ -514,7 +521,7 @@ export function parseDshJsonlContent(text: string): {
       if (typeof cfg.model === 'string' && cfg.model.trim()) model = cfg.model.trim()
       if (Array.isArray(header.tools)) {
         try {
-          toolsDefTokens = Math.max(0, Math.floor(JSON.stringify(header.tools).length / 4))
+          weights.工具定义 = JSON.stringify(header.tools).length / 4
         } catch {
           // ignore
         }
@@ -540,12 +547,12 @@ export function parseDshJsonlContent(text: string): {
         data.message && typeof data.message === 'object'
           ? (data.message as Record<string, unknown>)
           : data
-      systemTokens += estimateContentTokens(msg.content)
+      weights.系统提示词 += estimateContentTokens(msg.content)
       continue
     }
 
     if (evType === 'user/message') {
-      messageTokens += estimateContentTokens(data.content)
+      weights.用户消息 += estimateContentTokens(data.content)
       continue
     }
 
@@ -582,22 +589,25 @@ export function parseDshJsonlContent(text: string): {
         data.message && typeof data.message === 'object'
           ? (data.message as Record<string, unknown>)
           : null
-      toolOutputTokens += estimateContentTokens(msg ? msg.content : data.content)
+      weights.工具结果 += estimateContentTokens(msg ? msg.content : data.content)
       continue
     }
 
     if (evType === 'compaction/prune') {
       const shadowed = toNonNegNum(data.shadowedTokenCount)
       if (shadowed > 0) {
-        toolOutputTokens = Math.max(0, toolOutputTokens - Math.round(shadowed))
+        weights.工具结果 = Math.max(0, weights.工具结果 - Math.round(shadowed))
       }
       continue
     }
 
     if (evType === 'compaction/summary') {
       compactions++
-      toolOutputTokens = 0
-      messageTokens = estimateContentTokens(data.summary)
+      weights.工具结果 = 0
+      weights.用户消息 = 0
+      weights.历史回复 = 0
+      weights.压缩摘要 = estimateContentTokens(data.summary)
+      latestUsage = null
       continue
     }
 
@@ -606,31 +616,23 @@ export function parseDshJsonlContent(text: string): {
         data.message && typeof data.message === 'object'
           ? (data.message as Record<string, unknown>)
           : {}
-      messageTokens += estimateContentTokens(msg.content)
 
       const usage =
         data.usage && typeof data.usage === 'object'
           ? (data.usage as Record<string, unknown>)
           : null
       if (usage) {
-        const inTok = toNonNegNum(usage.inputTokens)
-        const cacheRead = toNonNegNum(usage.cacheReadTokens)
-        const cacheWrite = toNonNegNum(usage.cacheWriteTokens)
-        const outTok = toNonNegNum(usage.outputTokens)
-        const totalTok = toNonNegNum(usage.totalTokens)
-
-        let pressure = inTok + cacheRead + cacheWrite
-        if (pressure <= 0 && totalTok > 0) {
-          pressure = Math.max(0, totalTok - outTok)
-        }
+        const input = toNonNegNum(usage.inputTokens) + toNonNegNum(usage.cacheReadTokens) +
+          toNonNegNum(usage.cacheWriteTokens)
+        const pressure = input || toNonNegNum(usage.totalTokens) - toNonNegNum(usage.outputTokens)
         if (pressure > 0) {
           usedTokens = Math.round(pressure)
-        }
-        const stepIn = inTok + cacheRead + cacheWrite
-        if (stepIn > 0) {
-          cacheHitPercent = Math.round((cacheRead / stepIn) * 1000) / 10
+          latestUsage = usage
+          // This reply and any subsequent tool results first enter the next request.
+          Object.assign(latestInput, weights)
         }
       }
+      weights.历史回复 += estimateContentTokens(msg.content)
 
       if (openStepStartMs !== null && Array.isArray(data.stream)) {
         let firstChunkT: number | null = null
@@ -657,47 +659,10 @@ export function parseDshJsonlContent(text: string): {
     maxTokens > 0 ? Math.round((usedTokens / maxTokens) * 1000) / 10 : null
   const freeTokens = maxTokens > 0 ? Math.max(0, maxTokens - usedTokens) : null
 
-  const bucketSpecs = [
-    { label: '对话消息', raw: Math.max(0, messageTokens) },
-    { label: '工具输出', raw: Math.max(0, toolOutputTokens) },
-    { label: '工具定义', raw: Math.max(0, toolsDefTokens) },
-    { label: '系统指令', raw: Math.max(0, systemTokens) }
-  ]
-  const rawSum = bucketSpecs.reduce((acc, b) => acc + b.raw, 0)
-  const scaledBuckets =
-    rawSum > 0
-      ? bucketSpecs.map((b) => Math.round((b.raw / rawSum) * usedTokens))
-      : bucketSpecs.map(() => 0)
-
-  if (rawSum > 0) {
-    const diff = usedTokens - scaledBuckets.reduce((acc, v) => acc + v, 0)
-    if (diff !== 0) {
-      let maxIdx = 0
-      for (let i = 1; i < bucketSpecs.length; i++) {
-        if (bucketSpecs[i].raw > bucketSpecs[maxIdx].raw) maxIdx = i
-      }
-      scaledBuckets[maxIdx] = Math.max(0, scaledBuckets[maxIdx] + diff)
-    }
-  }
-
-  const denom = maxTokens > 0 ? maxTokens : usedTokens
-  const categories: DshContextCategoryItem[] = []
-  for (let i = 0; i < bucketSpecs.length; i++) {
-    const tokens = scaledBuckets[i]
-    if (tokens <= 0) continue
-    categories.push({
-      label: bucketSpecs[i].label,
-      tokens,
-      percent: denom > 0 ? Math.round((tokens / denom) * 1000) / 10 : null
-    })
-  }
-  if (maxTokens > 0 && freeTokens !== null && freeTokens > 0) {
-    categories.push({
-      label: '剩余空间',
-      tokens: freeTokens,
-      percent: Math.round((freeTokens / maxTokens) * 1000) / 10
-    })
-  }
+  const cached = toNonNegInt(latestUsage?.cacheReadTokens)
+  const written = toNonNegInt(latestUsage?.cacheWriteTokens) ?? 0
+  const output = toNonNegInt(latestUsage?.outputTokens)
+  const total = toNonNegInt(latestUsage?.totalTokens)
 
   return {
     isSubagent,
@@ -709,12 +674,12 @@ export function parseDshJsonlContent(text: string): {
       maxTokens,
       usedPercent,
       freeTokens,
-      cacheHitPercent,
+      ...requestUsage(usedTokens, cached, output, total, written),
       lastTtftMs,
       turnCount,
       toolCount,
       compactions,
-      categories
+      estimatedInput: latestUsage ? estimateInput(latestInput, usedTokens) : []
     }
   }
 }

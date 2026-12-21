@@ -9,11 +9,12 @@ import { parseCodexRollout, readCodexHandle, resolveCodexRollout } from './codex
 import { listDshSessionCandidates, parseDshSessionFile, resolveOrcaBotDir } from './dsh-context'
 import { resolveOrcaAppDataDir } from './orca-active-tab'
 import {
-  type ContextCategoryItem,
   type ContextModelItem,
   type ConversationContextUsage,
   type WorkspaceGitStatus,
   createEmptyContextUsage,
+  estimateInput,
+  requestUsage,
   toFiniteNumber,
   toNonNegInt
 } from './shared'
@@ -488,10 +489,8 @@ export function mergeContextModels(rawModels: unknown[]): ContextModelItem[] {
   return [...merged.values()].map(({ isCurrent: _isCurrent, ...item }) => item)
 }
 
-function aggregateCategories(rawCats: unknown[], maxTokens: number): ContextCategoryItem[] {
-  const bucketOrder = ['对话消息', '工具与 MCP', '系统与规则', '技能与子代理', '其他', '剩余空间'] as const
-  const totals = new Map<string, number>()
-
+function agyInputSources(rawCats: unknown[], input: number) {
+  const totals = { 对话消息: 0, '工具与 MCP': 0, 系统与规则: 0, 技能与子代理: 0, 其他: 0 }
   for (const item of rawCats) {
     if (!item || typeof item !== 'object') continue
     const cat = item as { key?: unknown; label?: unknown; tokens?: unknown; tone?: unknown }
@@ -500,37 +499,22 @@ function aggregateCategories(rawCats: unknown[], maxTokens: number): ContextCate
     const key = typeof cat.key === 'string' ? cat.key.toLowerCase() : ''
     const label = typeof cat.label === 'string' ? cat.label.trim().toLowerCase() : ''
 
-    let bucket = '其他'
-    if (key === 'free' || cat.tone === 'free' || label === '剩余空间') {
-      bucket = '剩余空间'
-    } else if (
-      label.includes('chat message') ||
-      label === 'messages' ||
-      label.includes('输入上下文') ||
-      label === 'input'
-    ) {
-      bucket = '对话消息'
+    // The parser also emits free space and a single input total when no breakdown exists.
+    if (key === 'free' || cat.tone === 'free' || label === '剩余空间' ||
+        key === 'input' || label === 'input' || label === '输入上下文') continue
+    if (label.includes('chat message') || label === 'messages') {
+      totals.对话消息 += tokens
     } else if (label.includes('tool')) {
-      bucket = '工具与 MCP'
+      totals['工具与 MCP'] += tokens
     } else if (label.includes('system') || label.includes('rule') || label === 'unspecified') {
-      bucket = '系统与规则'
+      totals.系统与规则 += tokens
     } else if (label.includes('skill') || label.includes('subagent') || label.includes('plugin')) {
-      bucket = '技能与子代理'
+      totals.技能与子代理 += tokens
+    } else {
+      totals.其他 += tokens
     }
-    totals.set(bucket, (totals.get(bucket) ?? 0) + tokens)
   }
-
-  const out: ContextCategoryItem[] = []
-  for (const label of bucketOrder) {
-    const tokens = totals.get(label) ?? 0
-    if (tokens <= 0) continue
-    out.push({
-      label,
-      tokens,
-      percent: maxTokens > 0 ? Math.round((tokens / maxTokens) * 1000) / 10 : null
-    })
-  }
-  return out
+  return estimateInput(totals, input)
 }
 
 /**
@@ -566,6 +550,11 @@ export async function readConversationContextUsage(
             modelName?: unknown
             latestResponseModel?: unknown
             contextWindow?: {
+              inputTokens?: unknown
+              cacheReadTokens?: unknown
+              outputTokens?: unknown
+              compactedPending?: boolean
+              source?: string
               usedTokens?: unknown
               maxTokens?: unknown
               usedPercent?: unknown
@@ -574,7 +563,6 @@ export async function readConversationContextUsage(
               compactions?: unknown
             }
             telemetry?: {
-              cacheHitPercent?: unknown
               lastTtftMs?: unknown
               avgTtftMs?: unknown
               turnCount?: unknown
@@ -593,6 +581,11 @@ export async function readConversationContextUsage(
                 : maxTokens > 0
                   ? Math.round((usedTokens / maxTokens) * 1000) / 10
                   : null
+            // telemetry is session-wide. Only a matching generation describes this input.
+            const input = toNonNegInt(cw.inputTokens)
+            const cached = toNonNegInt(cw.cacheReadTokens)
+            const current = !cw.compactedPending && (!cw.source || cw.source === 'provider-usage') &&
+              input !== null && input + (cached ?? 0) === usedTokens && usedTokens > 0
             const tel = raw?.telemetry
 
             const models: ContextModelItem[] = Array.isArray(cw.models)
@@ -612,14 +605,14 @@ export async function readConversationContextUsage(
               maxTokens,
               usedPercent,
               freeTokens: maxTokens > 0 ? Math.max(0, maxTokens - usedTokens) : null,
-              cacheHitPercent: toFiniteNumber(tel?.cacheHitPercent),
+              ...requestUsage(usedTokens, current ? cached : null, current ? toNonNegInt(cw.outputTokens) : null),
               lastTtftMs: toNonNegInt(tel?.lastTtftMs) ?? toNonNegInt(tel?.avgTtftMs),
               turnCount: toNonNegInt(tel?.turnCount) ?? 0,
               toolCount: toNonNegInt(tel?.toolCount) ?? 0,
               compactions: toNonNegInt(cw.compactions) ?? 0,
               models,
-              categories: Array.isArray(cw.categories)
-                ? aggregateCategories(cw.categories, maxTokens)
+              estimatedInput: Array.isArray(cw.categories)
+                ? agyInputSources(cw.categories, usedTokens)
                 : [],
               unavailableReason: ''
             }
@@ -739,6 +732,7 @@ export async function readConversationContextUsage(
               compactions: parsed.compactions,
               models: [],
               categories: parsed.categories,
+              estimatedInput: parsed.estimatedInput,
               unavailableReason: ''
             }
             setCachedSession(cacheKey, { stamp: cand.stamp, usage, dshModel })
