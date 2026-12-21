@@ -142,6 +142,7 @@ function clearConfirm(): void {
 }
 
 function armConfirm(key: string): void {
+  clearHelperConfirm()
   clearConfirm()
   set(confirmKey, key)
   confirmTimer = setTimeout(() => {
@@ -150,8 +151,12 @@ function armConfirm(key: string): void {
   }, 4000)
 }
 
-function makeHelperConfirmKey(workspaceKey: string | null, prompt: string): string {
-  return workspaceKey ? `${workspaceKey}::${prompt}` : ''
+function makeHelperConfirmKey(
+  workspaceKey: string | null,
+  scope: 'quick' | 'predict',
+  id: string
+): string {
+  return workspaceKey ? `${workspaceKey}::${scope}::${id}` : ''
 }
 
 function clearHelperConfirm(): void {
@@ -165,6 +170,7 @@ function clearHelperConfirm(): void {
 }
 
 function armHelperConfirm(key: string): void {
+  clearConfirm()
   clearHelperConfirm()
   set(helperConfirmKey, key)
   helperConfirmTimer = setTimeout(() => {
@@ -228,10 +234,19 @@ export function setup(ctx: PanelContext): void {
       }
       const currentHelperConfirm = read(helperConfirmKey)
       if (currentHelperConfirm) {
+        const wsPrefix = payload.workspaceKey ? `${payload.workspaceKey}::` : ''
+        const predictPrefix = wsPrefix ? `${wsPrefix}predict::` : ''
+        const stalePredict =
+          Boolean(predictPrefix) &&
+          currentHelperConfirm.startsWith(predictPrefix) &&
+          !payload.suggestions.some(
+            (text, idx) => currentHelperConfirm === `${predictPrefix}${idx}:${text}`
+          )
         if (
           payload.quasiCompacting ||
-          !payload.workspaceKey ||
-          !currentHelperConfirm.startsWith(`${payload.workspaceKey}::`)
+          !wsPrefix ||
+          !currentHelperConfirm.startsWith(wsPrefix) ||
+          stalePredict
         ) {
           clearHelperConfirm()
         }
@@ -279,6 +294,7 @@ async function runQuickAction(fallbackMsg: string, fn: () => Promise<void>): Pro
 
 function handleRefresh(): Promise<void> {
   clearConfirm()
+  clearHelperConfirm()
   return withBusy('刷新失败', async () => {
     flashFeedback('')
     const snap = await plugin.request('suggest.refresh')
@@ -403,6 +419,7 @@ async function handleSaveSettings(retry = true): Promise<void> {
 
 function handleRefreshWorkspace(): Promise<void> {
   clearConfirm()
+  clearHelperConfirm()
   return withBusy('工作区状态刷新失败', async () => {
     const snap = await plugin.request('suggest.refreshWorkspace')
     if (isPanelSnapshot(snap)) applyIncomingSnapshot(snap)
@@ -434,6 +451,7 @@ async function handleContextAction(
 
 function handleSelectSession(orcaSessionId: string): Promise<void> {
   clearConfirm()
+  clearHelperConfirm()
   return withBusy('切换会话失败', async () => {
     const res = await plugin.request('suggest.selectSession', { orcaSessionId })
     if (isPanelSnapshot(res)) {
@@ -447,6 +465,7 @@ function handleSelectSession(orcaSessionId: string): Promise<void> {
 
 function handleSend(s: PanelSnapshot, text: string, clearDraft = false, unpin = false): Promise<void> {
   clearConfirm()
+  clearHelperConfirm()
   const trimmed = text.trim()
   if (!trimmed) return Promise.resolve()
   return withBusy('发送失败', async () => {
@@ -967,6 +986,47 @@ function ContextCard(props: {
   )
 }
 
+function getHelperDispatchMeta(
+  s: PanelSnapshot,
+  helperTarget: HelperTargetInfo | null,
+  isBusy: boolean
+): {
+  helperUnavailable: boolean
+  helperPinnedMissing: boolean
+  helperDisabled: boolean
+  shortModel: string
+  destDesc: string
+  disabledReason: string
+} {
+  const helperUnavailable = Boolean(helperTarget?.unavailableReason)
+  const helperPinnedMissing = helperTarget?.mode === 'pinned' && !helperTarget.resolvedSessionId
+  const helperDisabled =
+    isBusy || s.quasiCompacting || !s.workspaceKey || helperUnavailable || helperPinnedMissing
+  const shortModel = formatShortHelperModel(helperTarget?.model ?? DEFAULT_HELPER_MODEL)
+  const destDesc = helperTarget?.unavailableReason
+    ? helperTarget.unavailableReason
+    : helperTarget?.resolvedSessionId
+      ? `发往 ${helperTarget.resolvedLabel}`
+      : `后台新建 DSH（${shortModel}）并发送`
+  const disabledReason = helperTarget?.unavailableReason
+    ? helperTarget.unavailableReason
+    : helperPinnedMissing
+      ? '指定的轻量会话已关闭，请在常用指令设置中重选或切回自动'
+      : s.quasiCompacting
+        ? '正在执行准压缩接力…'
+        : !s.workspaceKey
+          ? '当前无活跃工作区'
+          : ''
+  return {
+    helperUnavailable,
+    helperPinnedMissing,
+    helperDisabled,
+    shortModel,
+    destDesc,
+    disabledReason
+  }
+}
+
 function QuickPromptsCard(props: {
   s: PanelSnapshot
   quickPrompts: string[]
@@ -977,11 +1037,9 @@ function QuickPromptsCard(props: {
 }): OrcaNode {
   const { s, quickPrompts, helperQuickPrompts, helperTarget, activeHelperConfirmKey, isBusy } = props
   const qe = read(quickEditor)
-  const helperUnavailable = Boolean(helperTarget?.unavailableReason)
-  const helperPinnedMissing = helperTarget?.mode === 'pinned' && !helperTarget.resolvedSessionId
-  const helperDisabled =
-    isBusy || s.quasiCompacting || !s.workspaceKey || helperUnavailable || helperPinnedMissing
-  const shortModel = formatShortHelperModel(helperTarget?.model ?? DEFAULT_HELPER_MODEL)
+  const helperMeta = getHelperDispatchMeta(s, helperTarget, isBusy)
+  const { helperUnavailable, helperPinnedMissing, helperDisabled, shortModel, destDesc, disabledReason } =
+    helperMeta
   const helperBadge: { text: string; tone: 'neutral' | 'accent' | 'warning' } = helperUnavailable
     ? { text: '暂不可用', tone: 'warning' }
     : helperPinnedMissing
@@ -1006,11 +1064,6 @@ function QuickPromptsCard(props: {
             ? '已指定'
             : helperTarget.resolvedLabel
           : ''
-  const destDesc = helperTarget?.unavailableReason
-    ? helperTarget.unavailableReason
-    : helperTarget?.resolvedSessionId
-      ? `发往 ${helperTarget.resolvedLabel}`
-      : `后台新建 DSH（${shortModel}）并发送`
 
   const dshOptions: Array<{ value: string; label: string; disabled?: boolean }> = [
     {
@@ -1296,7 +1349,7 @@ function QuickPromptsCard(props: {
               </Row>
               <Row gap="xs" wrap>
                 {helperQuickPrompts.map((prompt) => {
-                  const key = makeHelperConfirmKey(s.workspaceKey, prompt)
+                  const key = makeHelperConfirmKey(s.workspaceKey, 'quick', prompt)
                   const isConfirming = Boolean(key) && activeHelperConfirmKey === key
                   const isRemote = isRemoteWritePrompt(prompt)
                   return (
@@ -1308,11 +1361,13 @@ function QuickPromptsCard(props: {
                       tone={isConfirming ? 'warning' : 'accent'}
                       disabled={helperDisabled}
                       tooltip={
-                        isConfirming
-                          ? `再次点击将${destDesc}：${prompt}`
-                          : isRemote
-                            ? `两步确认后${destDesc}：${prompt}`
-                            : `${destDesc}：${prompt}`
+                        disabledReason
+                          ? disabledReason
+                          : isConfirming
+                            ? `再次点击将${destDesc}：${prompt}`
+                            : isRemote
+                              ? `两步确认后${destDesc}：${prompt}`
+                              : `${destDesc}：${prompt}`
                       }
                       onPress={() => {
                         if (isRemote && !isConfirming) {
@@ -1510,9 +1565,12 @@ function ModelSettingsCard(): OrcaNode {
 function PredictionSection(props: {
   s: PanelSnapshot
   pinnedSet: Set<string>
+  helperTarget: HelperTargetInfo | null
+  activeHelperConfirmKey: string
   isBusy: boolean
 }): OrcaNode {
-  const { s, pinnedSet, isBusy } = props
+  const { s, pinnedSet, helperTarget, activeHelperConfirmKey, isBusy } = props
+  const helperMeta = getHelperDispatchMeta(s, helperTarget, isBusy)
   const draftValue = read(draft)
   const toastState = read(toast)
   const copiedValue = read(copiedText)
@@ -1576,61 +1634,91 @@ function PredictionSection(props: {
         </Box>
       ) : orderedSuggestions.length > 0 ? (
         <Stack gap="xs">
-          {orderedSuggestions.map(({ text, idx }) => (
-            <Box
-              key={idx}
-              border={idx === s.selectedIndex ? 'accent' : true}
-              radius="md"
-              padding="sm"
-              background="card"
-              gap="xs"
-            >
-              <Text size="sm">{text}</Text>
-              <Row gap="xs" align="center" justify="between">
-                <Row gap="xs" align="center">
-                  <Button
-                    size="xs"
-                    variant="solid"
-                    tone="accent"
-                    icon={s.targetKind === 'terminal' ? 'terminal' : 'play'}
-                    disabled={isBusy}
-                    onPress={() => void handleSend(s, text)}
-                  >
-                    {s.targetKind === 'terminal' ? '填入草稿' : '发送'}
-                  </Button>
-                  <Button
-                    size="xs"
-                    variant="outline"
-                    icon="edit"
-                    disabled={isBusy}
-                    onPress={() => set(draft, text)}
-                  >
-                    编辑
-                  </Button>
+          {orderedSuggestions.map(({ text, idx }) => {
+            const helperKey = makeHelperConfirmKey(s.workspaceKey, 'predict', `${idx}:${text}`)
+            const isHelperConfirming = Boolean(helperKey) && activeHelperConfirmKey === helperKey
+            const isRemote = isRemoteWritePrompt(text)
+            return (
+              <Box
+                key={idx}
+                border={idx === s.selectedIndex ? 'accent' : true}
+                radius="md"
+                padding="sm"
+                background="card"
+                gap="xs"
+              >
+                <Text size="sm">{text}</Text>
+                <Row gap="xs" align="center" justify="between" wrap>
+                  <Row gap="xs" align="center" wrap>
+                    <Button
+                      size="xs"
+                      variant="solid"
+                      tone="accent"
+                      icon={s.targetKind === 'terminal' ? 'terminal' : 'play'}
+                      disabled={isBusy}
+                      onPress={() => void handleSend(s, text)}
+                    >
+                      {s.targetKind === 'terminal' ? '填入草稿' : '发送'}
+                    </Button>
+                    <Button
+                      size="xs"
+                      variant="outline"
+                      icon="edit"
+                      disabled={isBusy}
+                      onPress={() => set(draft, text)}
+                    >
+                      编辑
+                    </Button>
+                    <Button
+                      size="xs"
+                      icon={isHelperConfirming ? 'warning' : 'zap'}
+                      variant={isHelperConfirming ? 'solid' : 'outline'}
+                      tone={isHelperConfirming ? 'warning' : 'accent'}
+                      disabled={helperMeta.helperDisabled}
+                      tooltip={
+                        helperMeta.disabledReason
+                          ? helperMeta.disabledReason
+                          : isHelperConfirming
+                            ? `再次点击将${helperMeta.destDesc}：${text}`
+                            : isRemote
+                              ? `两步确认后${helperMeta.destDesc}：${text}`
+                              : `${helperMeta.destDesc}：${text}`
+                      }
+                      onPress={() => {
+                        if (isRemote && !isHelperConfirming) {
+                          armHelperConfirm(helperKey)
+                          return
+                        }
+                        void handleSendHelper(s, text)
+                      }}
+                    >
+                      {isHelperConfirming ? '确认轻量' : '轻量'}
+                    </Button>
+                  </Row>
+                  <Row gap="xs" align="center">
+                    <IconButton
+                      icon="star"
+                      label={pinnedSet.has(text) ? '取消钉住' : '钉住到备选夹'}
+                      size="xs"
+                      variant="ghost"
+                      tone={pinnedSet.has(text) ? 'accent' : 'neutral'}
+                      disabled={isBusy}
+                      onPress={() => void handleTogglePin(text)}
+                    />
+                    <IconButton
+                      icon={copiedValue === text ? 'check' : 'copy'}
+                      label={copiedValue === text ? '已复制' : '复制'}
+                      size="xs"
+                      variant="ghost"
+                      tone={copiedValue === text ? 'success' : 'neutral'}
+                      disabled={isBusy}
+                      onPress={() => void handleCopy(text)}
+                    />
+                  </Row>
                 </Row>
-                <Row gap="xs" align="center">
-                  <IconButton
-                    icon="star"
-                    label={pinnedSet.has(text) ? '取消钉住' : '钉住到备选夹'}
-                    size="xs"
-                    variant="ghost"
-                    tone={pinnedSet.has(text) ? 'accent' : 'neutral'}
-                    disabled={isBusy}
-                    onPress={() => void handleTogglePin(text)}
-                  />
-                  <IconButton
-                    icon={copiedValue === text ? 'check' : 'copy'}
-                    label={copiedValue === text ? '已复制' : '复制'}
-                    size="xs"
-                    variant="ghost"
-                    tone={copiedValue === text ? 'success' : 'neutral'}
-                    disabled={isBusy}
-                    onPress={() => void handleCopy(text)}
-                  />
-                </Row>
-              </Row>
-            </Box>
-          ))}
+              </Box>
+            )
+          })}
         </Stack>
       ) : isConfigError ? null : (
         <EmptyState
@@ -1747,7 +1835,13 @@ export default function Panel() {
         {PinnedCard({ s, pinned, targetKind: s.targetKind, isBusy })}
       </Stack>
 
-      {PredictionSection({ s, pinnedSet: new Set(pinned), isBusy })}
+      {PredictionSection({
+        s,
+        pinnedSet: new Set(pinned),
+        helperTarget: s.helperTarget ?? null,
+        activeHelperConfirmKey,
+        isBusy
+      })}
     </Box>
   )
 }
