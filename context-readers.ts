@@ -5,6 +5,7 @@ import { join } from 'node:path'
 import { pathToFileURL } from 'node:url'
 import { promisify } from 'node:util'
 import type { OrcaWorkerApi } from 'orca/worker'
+import { parseCodexRollout, readCodexHandle, resolveCodexRollout } from './codex-context'
 import { listDshSessionCandidates, parseDshSessionFile, resolveOrcaBotDir } from './dsh-context'
 import { resolveOrcaAppDataDir } from './orca-active-tab'
 import {
@@ -559,7 +560,7 @@ function aggregateCategories(rawCats: unknown[], maxTokens: number): ContextCate
 }
 
 /**
- * Read conversation context occupancy for AGY, DSH, or Orca session fallback.
+ * Read conversation context occupancy for AGY, DSH, Codex, or Orca session fallback.
  */
 export async function readConversationContextUsage(
   orca: OrcaWorkerApi,
@@ -567,6 +568,9 @@ export async function readConversationContextUsage(
   options: {
     picked?: AgentListItem
     detectedAgent: string | null
+    terminalId?: string
+    hostAgents?: { agent: string | null; terminalId: string | null; sessionId?: string | null }[]
+    multipleCodexTerminals?: boolean
     localDir?: string | null
     resolvedLocation?: ResolvedWorkspaceLocation
     force?: boolean
@@ -656,6 +660,40 @@ export async function readConversationContextUsage(
   }
 
   const normDetected = detectedAgent?.trim().toLowerCase() ?? ''
+  if (normDetected === 'codex' && !options.resolvedLocation?.remote &&
+      (!picked?.hostId || picked.hostId === 'local')) {
+    try {
+      const sessionId = picked?.orcaSessionId
+      const handle = sessionId ? await readCodexHandle(sessionId) : null
+      let threadId = handle?.threadId
+      if (!threadId && (!picked || picked.kind === 'terminal')) {
+        const agents = options.hostAgents ??
+          (await orca.host.call('agents.list', { workspaceId: targetKey })).agents
+        const terminals = agents.filter(a => a.agent === 'codex' && a.terminalId)
+        const match = terminals.find(a => a.terminalId === options.terminalId ||
+          (sessionId && a.sessionId === sessionId))
+        // Only the read-only dashboard can use an unambiguous cold-start fallback.
+        const sole = !options.terminalId && !options.multipleCodexTerminals && terminals.length === 1
+        threadId = (match ?? (sole ? terminals[0] : undefined))?.sessionId ?? undefined
+      }
+      const id = threadId ?? sessionId
+      const path = id && await resolveCodexRollout(id, handle?.suffix)
+      if (!path) {
+        return { usage: { ...createEmptyContextUsage('尚未找到当前 Codex 会话记录'), threadId } }
+      }
+      const stat = statSync(path)
+      const stamp = `${stat.mtimeMs}:${stat.size}`
+      const cacheKey = `codex:${path}`
+      const cached = !force && getCachedSession(cacheKey, stamp)
+      const usage = cached ? cached.usage : await parseCodexRollout(path)
+      if (!cached) setCachedSession(cacheKey, { stamp, usage })
+      return { usage: { ...usage, threadId } }
+    } catch (err) {
+      logError(`codex context error: ${err instanceof Error ? err.message : String(err)}`)
+      return { usage: createEmptyContextUsage('暂时无法读取 Codex 上下文') }
+    }
+  }
+
   let dshPendingEmpty = false
   if (normDetected === 'dsh') {
     try {

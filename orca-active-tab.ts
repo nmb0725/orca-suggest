@@ -123,7 +123,7 @@ export function resolveActiveProfileDir(): string | null {
   return existsSync(dir) ? dir : null
 }
 
-type SqliteRow = { part_key?: unknown; payload?: unknown }
+type SqliteRow = Record<string, unknown>
 type SqliteDatabaseLike = {
   exec(sql: string): void
   prepare(sql: string): { all(): SqliteRow[] }
@@ -147,14 +147,15 @@ async function loadNodeSqlite(): Promise<SqliteModuleLike | null> {
   return cachedSqliteModule
 }
 
-async function queryWorkspaceSessionRows(dbPath: string): Promise<SqliteRow[]> {
+// Callers supply static queries or strictly validated UUIDs for both SQLite backends.
+export async function queryReadonlyRows(dbPath: string, sql: string): Promise<SqliteRow[]> {
   const sqlite = await loadNodeSqlite()
   if (sqlite?.DatabaseSync) {
     let db: SqliteDatabaseLike | null = null
     try {
       db = new sqlite.DatabaseSync(dbPath, { readOnly: true })
       db.exec('PRAGMA busy_timeout = 500;')
-      const rows = db.prepare(WORKSPACE_SESSION_SQL).all()
+      const rows = db.prepare(sql).all()
       if (Array.isArray(rows)) return rows
     } catch {
       // fall back to sqlite3 CLI
@@ -171,7 +172,7 @@ async function queryWorkspaceSessionRows(dbPath: string): Promise<SqliteRow[]> {
 
   const { stdout } = await execFileAsync(
     SQLITE3_BIN,
-    ['-readonly', '-json', '-cmd', '.timeout 500', dbPath, WORKSPACE_SESSION_SQL],
+    ['-readonly', '-json', '-cmd', '.timeout 500', dbPath, sql],
     { timeout: 2500, maxBuffer: 4 * 1024 * 1024, windowsHide: true }
   )
   const parsed = stdout.trim() ? safeParseJson<unknown>(stdout) : []
@@ -198,7 +199,7 @@ export async function readActiveTabSnapshot(force = false): Promise<ActiveTabSna
 
   let rows: SqliteRow[] = []
   try {
-    rows = await queryWorkspaceSessionRows(dbPath)
+    rows = await queryReadonlyRows(dbPath, WORKSPACE_SESSION_SQL)
   } catch {
     return force ? empty : cachedSnapshot ?? empty
   }

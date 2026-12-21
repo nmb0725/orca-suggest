@@ -54,7 +54,7 @@ export type ContextModelItem = {
 
 export type ConversationContextUsage = {
   available: boolean
-  source: 'antigravity' | 'dsh' | 'orca-session' | 'none'
+  source: 'antigravity' | 'dsh' | 'codex' | 'orca-session' | 'none'
   modelLabel: string
   usedTokens: number
   maxTokens: number
@@ -67,6 +67,8 @@ export type ConversationContextUsage = {
   compactions: number
   models: ContextModelItem[]
   categories: ContextCategoryItem[]
+  estimatedInput?: ContextCategoryItem[]
+  threadId?: string
   unavailableReason: string
 }
 
@@ -389,6 +391,46 @@ export function classifyPredictionError(err: unknown): Exclude<PredictionErrorKi
   return 'other'
 }
 
+export function roundPercent(percent: number): number {
+  return Math.round(percent * 10) / 10
+}
+
+export function getContextHealth(
+  ctx: ConversationContextUsage | null
+): { label: string; tone: 'success' | 'warning' | 'danger'; strong: boolean } | null {
+  if (!ctx || !ctx.available || ctx.usedTokens <= 0) return null
+  const pct = ctx.usedPercent === null ? null : roundPercent(ctx.usedPercent)
+  if (ctx.source === 'codex') {
+    if (pct === null) return null
+    if (pct >= 80) return { label: '即将压缩', tone: 'danger', strong: true }
+    if (pct >= 50) return { label: '建议压缩', tone: 'warning', strong: true }
+    if (pct >= 30) return { label: '偏高', tone: 'warning', strong: false }
+    return { label: '健康', tone: 'success', strong: false }
+  }
+  if (ctx.source === 'dsh') {
+    if ((pct !== null && pct >= 80) || ctx.usedTokens >= 240_000) {
+      return { label: '临近压缩', tone: 'danger', strong: true }
+    }
+    if ((pct !== null && pct >= 50) || ctx.usedTokens >= 180_000) {
+      return { label: '较高', tone: 'warning', strong: true }
+    }
+    if (ctx.usedTokens >= 120_000) {
+      return { label: '偏高', tone: 'warning', strong: false }
+    }
+    return { label: '健康', tone: 'success', strong: false }
+  }
+  if ((pct !== null && pct >= 80) || ctx.usedTokens >= 400_000) {
+    return { label: '即将压缩', tone: 'danger', strong: true }
+  }
+  if ((pct !== null && pct >= 50) || ctx.usedTokens >= 250_000) {
+    return { label: '建议压缩', tone: 'warning', strong: true }
+  }
+  if (ctx.usedTokens >= 150_000) {
+    return { label: '偏高', tone: 'warning', strong: false }
+  }
+  return { label: '健康', tone: 'success', strong: false }
+}
+
 export type StatusBarView = {
   text: string
   icon: 'lightbulb' | 'warning'
@@ -402,7 +444,7 @@ export type StatusBarView = {
 export function computeStatusBarView(snap: PanelSnapshot): StatusBarView {
   const pct =
     snap.contextUsage?.available && snap.contextUsage.usedPercent !== null
-      ? Math.round(snap.contextUsage.usedPercent)
+      ? roundPercent(snap.contextUsage.usedPercent)
       : null
   const pctSuffix = pct !== null ? ` · 上下文 ${pct}%` : ''
 
@@ -411,7 +453,7 @@ export function computeStatusBarView(snap: PanelSnapshot): StatusBarView {
       text: snap.errorKind === 'connection' ? '预测 · 断连' : '预测 · 异常',
       icon: 'warning',
       tone: 'warning',
-      tooltip: `${snap.notice || '预测模型异常'} — 点击打开面板检查设置`
+      tooltip: `${snap.notice || '预测模型异常'}${pctSuffix} — 点击打开面板检查设置`
     }
   }
 

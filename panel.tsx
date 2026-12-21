@@ -25,6 +25,7 @@ import {
 } from 'orca'
 import {
   type ContextAction,
+  type ContextCategoryItem,
   type ConversationContextUsage,
   DEFAULT_BASE_URL,
   DEFAULT_QUICK_PROMPTS,
@@ -34,6 +35,7 @@ import {
   type TestConnectionResult,
   type WorkspaceGitStatus,
   type WorkspaceSessionItem,
+  getContextHealth,
   createEmptySnapshot
 } from './shared'
 
@@ -104,12 +106,17 @@ function applyIncomingSnapshot(snap: PanelSnapshot): void {
   set(state, snap)
 }
 
-function makeActionKey(
-  workspaceKey: string | null | undefined,
-  activeSessionId: string | null | undefined,
-  action: ContextAction | null | undefined
-): string {
-  return action ? `${workspaceKey ?? ''}:${activeSessionId ?? ''}:${action.command}` : ''
+function makeActionKey(s: PanelSnapshot): string {
+  if (!s.contextAction) return ''
+  return [s.workspaceKey, s.activeSessionId, s.contextUsage?.threadId, s.contextAction.command].join(':')
+}
+
+function expectedTarget(s: PanelSnapshot) {
+  return {
+    expectedWorkspaceKey: s.workspaceKey,
+    expectedSessionId: s.activeSessionId,
+    expectedThreadId: s.contextUsage?.threadId ?? ''
+  }
 }
 
 function clearConfirm(): void {
@@ -179,11 +186,7 @@ export function setup(ctx: PanelContext): void {
       if (!isPanelSnapshot(payload)) return
       const currentConfirm = read(confirmKey)
       if (currentConfirm) {
-        const nextKey = makeActionKey(
-          payload.workspaceKey,
-          payload.activeSessionId,
-          payload.contextAction
-        )
+        const nextKey = makeActionKey(payload)
         if (payload.status === 'working' || payload.quasiCompacting || nextKey !== currentConfirm) {
           clearConfirm()
         }
@@ -361,12 +364,11 @@ function handleRefreshWorkspace(): Promise<void> {
 }
 
 async function handleContextAction(
-  workspaceKey: string | null,
-  activeSessionId: string | null,
+  s: PanelSnapshot,
   action: ContextAction
 ): Promise<void> {
   if (read(busy)) return
-  const expectedKey = makeActionKey(workspaceKey, activeSessionId, action)
+  const expectedKey = makeActionKey(s)
   if (read(confirmKey) !== expectedKey) {
     armConfirm(expectedKey)
     return
@@ -377,8 +379,7 @@ async function handleContextAction(
     flashFeedback('')
     const res = await plugin.request('suggest.contextAction', {
       command: action.command,
-      expectedWorkspaceKey: workspaceKey,
-      expectedSessionId: activeSessionId
+      ...expectedTarget(s)
     })
     const msg = readMessageField(res)
     if (msg) flashFeedback(msg)
@@ -404,8 +405,7 @@ function handleSend(s: PanelSnapshot, text: string, clearDraft = false, unpin = 
   if (!trimmed) return Promise.resolve()
   return withBusy('发送失败', async () => {
     const res = (await plugin.request('suggest.send', {
-      expectedWorkspaceKey: s.workspaceKey,
-      expectedSessionId: s.activeSessionId,
+      ...expectedTarget(s),
       text: trimmed,
       ...(unpin ? { unpin: true } : {})
     })) as { ok?: boolean; message?: string }
@@ -572,34 +572,6 @@ function formatTokens(n: number): string {
   return String(Math.round(n))
 }
 
-function getContextHealth(
-  ctx: ConversationContextUsage | null
-): { label: string; tone: 'success' | 'warning' | 'danger'; strong: boolean } | null {
-  if (!ctx || !ctx.available || ctx.usedTokens <= 0) return null
-  if (ctx.source === 'dsh') {
-    if ((ctx.usedPercent !== null && ctx.usedPercent >= 80) || ctx.usedTokens >= 240_000) {
-      return { label: '临近压缩', tone: 'danger', strong: true }
-    }
-    if ((ctx.usedPercent !== null && ctx.usedPercent >= 50) || ctx.usedTokens >= 180_000) {
-      return { label: '较高', tone: 'warning', strong: true }
-    }
-    if (ctx.usedTokens >= 120_000) {
-      return { label: '偏高', tone: 'warning', strong: false }
-    }
-    return { label: '健康', tone: 'success', strong: false }
-  }
-  if ((ctx.usedPercent !== null && ctx.usedPercent >= 80) || ctx.usedTokens >= 400_000) {
-    return { label: '即将压缩', tone: 'danger', strong: true }
-  }
-  if ((ctx.usedPercent !== null && ctx.usedPercent >= 50) || ctx.usedTokens >= 250_000) {
-    return { label: '建议压缩', tone: 'warning', strong: true }
-  }
-  if (ctx.usedTokens >= 150_000) {
-    return { label: '偏高', tone: 'warning', strong: false }
-  }
-  return { label: '健康', tone: 'success', strong: false }
-}
-
 function formatTelemetryLine(ctx: ConversationContextUsage): string {
   const parts: string[] = []
   if (ctx.cacheHitPercent !== null) parts.push(`缓存 ${Math.round(ctx.cacheHitPercent)}%`)
@@ -631,6 +603,13 @@ function formatWorkspaceSummary(ws: WorkspaceGitStatus | null): {
   }
 }
 
+function categoryRows(items: ContextCategoryItem[], prefix = '') {
+  return items.map(({ label, tokens, percent }) => ({
+    label,
+    value: prefix + formatTokens(tokens) + (percent === null ? '' : ` (${percent.toFixed(1)}%)`)
+  }))
+}
+
 function ContextCard(props: {
   s: PanelSnapshot
   ws: WorkspaceGitStatus | null
@@ -647,11 +626,7 @@ function ContextCard(props: {
   const telemetryLine = ctx && ctx.available ? formatTelemetryLine(ctx) : ''
   const wsSummary = formatWorkspaceSummary(ws)
   const contextAction = s.contextAction ?? null
-  const expectedConfirmKey = makeActionKey(
-    s.workspaceKey ?? null,
-    s.activeSessionId ?? null,
-    contextAction
-  )
+  const expectedConfirmKey = makeActionKey(s)
   const isConfirming = Boolean(expectedConfirmKey) && activeConfirmKey === expectedConfirmKey
   const actionVariant: 'solid' | 'outline' =
     isConfirming || (contextAction && strongTone) ? 'solid' : 'outline'
@@ -692,13 +667,7 @@ function ContextCard(props: {
                         ? `再次点击将向 ${contextAction.agent} 发送 ${contextAction.command}`
                         : `两步确认后发送 ${contextAction.command}（压缩当前上下文）`
               }
-              onPress={() =>
-                void handleContextAction(
-                  s.workspaceKey ?? null,
-                  s.activeSessionId ?? null,
-                  contextAction
-                )
-              }
+              onPress={() => void handleContextAction(s, contextAction)}
             >
               {s.quasiCompacting
                 ? '压缩中…'
@@ -783,18 +752,20 @@ function ContextCard(props: {
             </Text>
           ) : null}
 
-          {ctx.categories.length > 0 ? (
+          {ctx.categories.length || ctx.estimatedInput?.length ? (
             <Collapsible title="查看上下文组成" defaultOpen={false}>
-              <KeyValue
-                label="上下文分类占用"
-                items={ctx.categories.map((cat) => ({
-                  label: cat.label,
-                  value:
-                    cat.percent !== null
-                      ? `${formatTokens(cat.tokens)} (${cat.percent.toFixed(1)}%)`
-                      : formatTokens(cat.tokens)
-                }))}
-              />
+              {ctx.estimatedInput?.length ? (
+                <KeyValue
+                  label="输入来源估算（占输入比例）"
+                  items={categoryRows(ctx.estimatedInput, '≈')}
+                />
+              ) : null}
+              {ctx.categories.length ? (
+                <KeyValue
+                  label={ctx.source === 'codex' ? '本次用量（占已用比例）' : '上下文分类占用'}
+                  items={categoryRows(ctx.categories)}
+                />
+              ) : null}
             </Collapsible>
           ) : null}
         </Stack>
