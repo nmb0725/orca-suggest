@@ -6,11 +6,17 @@
 
 ![Local Suggest](docs/social-preview.png)
 
-Orca 插件:读取当前会话上下文,在右侧面板用**本地 OpenAI 兼容模型**预测你的下一句回复,并附带多会话上下文健康面板(token 用量、压缩建议)。全部推理在本机完成,对话内容不出机器。
+Orca 插件:读取当前会话上下文,在右侧面板用**本地 OpenAI 兼容模型**预测你的下一句回复,并附带多会话上下文健康面板(token 用量、压缩建议)。轻量会话指令由所选 DSH 模型处理，可使用本地或云端服务。
 
-An Orca plugin that reads your current session context and **predicts your next reply with a local OpenAI-compatible model** in a right-sidebar panel, alongside a multi-session context-health dashboard (token usage, compaction advice). All inference runs on your own machine — conversations never leave it.
+An Orca plugin that reads your current session context and **predicts your next reply with a local OpenAI-compatible model** in a right-sidebar panel, alongside a multi-session context-health dashboard (token usage, compaction advice). Helper prompts use the selected DSH model, which may run locally or in the cloud.
 
 ## 新功能 What's New(0.2.x)
+
+### 0.2.12 · 轻量会话模型下拉选择 / DSH model picker
+
+点「常用指令」右上角 ⚙，在「轻量模型 (DSH)」中选择当前工作区可用的模型。选择后自动保存为所有工作区的轻量模型，已指定的会话保持不变。列表在展开设置时加载，也可手动刷新。找不到模型时选「自定义输入」，填写 `provider/model` 后保存。
+
+Open ⚙ in Quick Prompts to choose a DSH model available in the current workspace. The selection saves immediately across workspaces. Pinned sessions stay pinned. The list loads when you open settings and can be refreshed manually. To use an unlisted model, choose custom input and save its `provider/model` ID.
 
 ### 面板内嵌模型设置与连接自检 / Inline model settings & connection test
 
@@ -61,8 +67,8 @@ Every prediction supports **send / edit-as-draft / copy / pin**. Pinned items li
   Manage quick prompts inside the panel: send/draft toggle, add or remove entries, restore defaults — synced to plugin settings.
 - **轻量会话指令**:常用指令可发往工作区匹配模型的后台 DSH 会话,与主会话并行不互扰;远程写入指令两步确认。
   Helper quick prompts dispatch to a background DSH session matching the workspace model — runs alongside the main session without touching its context; remote-write prompts require a two-step confirm.
-- **完全本地推理**:兼容任意 OpenAI 兼容服务(Ollama、LM Studio、OMLX 等),地址 / 模型 / Key 全部可在面板内修改,推理不出本机。
-  Works with any OpenAI-compatible server (Ollama, LM Studio, OMLX, …); everything is editable in-panel and all inference stays local.
+- **本地预测**：兼容 OpenAI 兼容服务（Ollama、LM Studio、OMLX 等），可在面板内修改预测服务地址、模型和 Key。
+  Configure a local OpenAI-compatible prediction server (Ollama, LM Studio, OMLX, …), model and API key directly in the panel.
 - **跨平台支持**:macOS / Windows / Linux。Cross-platform: macOS / Windows / Linux.
 
 ## 界面一览 Screenshots
@@ -98,7 +104,7 @@ Every prediction supports **send / edit-as-draft / copy / pin**. Pinned items li
 | `apiKey` | 可选;留空自动读取本机 `OMLX_API_KEY`,免鉴权服务(如 Ollama)留空即可 / Optional; falls back to local `OMLX_API_KEY`; leave empty for auth-free servers (e.g. Ollama) | 空 empty |
 | `quickPrompts` | 快捷指令,用 `\|` 或换行分隔(也可直接在面板内管理) / Quick prompts, separated by `\|` or newlines (also editable in-panel) | `继续\|先给方案别改代码\|跑测试验证\|总结本次改动` |
 | `helperQuickPrompts` | 轻量会话指令,用 `\|` 或换行分隔;留空隐藏轻量分组(也可在面板内管理) / Helper quick prompts, separated by `\|` or newlines; empty hides the helper group (also editable in-panel) | `检查改动并 commit\|推送当前分支 (push)` |
-| `helperModel` | 轻量会话使用的 DSH 模型(如 `omlx/qw38`);留空用 DSH 默认模型 / DSH model for helper sessions (e.g. `omlx/qw38`); empty falls back to the DSH default | `omlx/qw38` |
+| `helperModel` | 轻量会话模型。留空可复用任意 DSH 会话，新建时使用 DSH 默认模型 / Helper model. An empty value allows reuse of any DSH chat and uses the DSH default for new chats. | `omlx/qw38` |
 
 ## 项目结构 Structure
 

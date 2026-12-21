@@ -18,6 +18,7 @@ import {
 import {
   DSH_SUMMARY_REQUEST_PROMPT,
   buildHandoffPrompt,
+  dshModelOptions,
   extractHandoffSummary,
   formatDshModelLabel,
   isOrcaBotDir,
@@ -31,6 +32,7 @@ import {
   DEFAULT_BASE_URL,
   DEFAULT_HELPER_MODEL,
   DEFAULT_HELPER_QUICK_PROMPTS,
+  HELPER_MODEL_MAX_LENGTH,
   DEFAULT_MODEL,
   DEFAULT_QUICK_PROMPTS,
   type HelperTargetInfo,
@@ -353,7 +355,7 @@ function parseHelperQuickPrompts(raw: unknown): string[] {
 
 function parseHelperModel(raw: unknown): string {
   if (raw === undefined || raw === null || typeof raw !== 'string') return DEFAULT_HELPER_MODEL
-  return sanitizeLine(raw, 80)
+  return sanitizeLine(raw, HELPER_MODEL_MAX_LENGTH)
 }
 
 function applySettings(raw: Record<string, JsonValue> | null | undefined): void {
@@ -817,18 +819,11 @@ function extractLaunchedSessionId(resp: unknown): string | null {
 }
 
 function snapshotFor(key: string | null): PanelSnapshot {
-  if (!key) {
-    return {
-      ...createEmptySnapshot(config.model, config.quickPrompts, config.helperQuickPrompts),
-      modKey: MOD_KEY,
-      baseUrl: config.baseUrl,
-      errorKind: null
-    }
-  }
-  const ws = workspaces.get(key)
+  const ws = key ? workspaces.get(key) : null
   if (!ws) {
     return {
       ...createEmptySnapshot(config.model, config.quickPrompts, config.helperQuickPrompts),
+      helperModel: config.helperModel,
       workspaceKey: key,
       modKey: MOD_KEY,
       baseUrl: config.baseUrl,
@@ -846,6 +841,7 @@ function snapshotFor(key: string | null): PanelSnapshot {
     stats: ws.cache?.stats ?? null,
     quickPrompts: [...config.quickPrompts],
     helperQuickPrompts: [...config.helperQuickPrompts],
+    helperModel: config.helperModel,
     helperTarget: ws.helperTarget,
     workspace: ws.gitStatus,
     pinned: [...ws.pinned],
@@ -1115,11 +1111,12 @@ async function readWorkspaceStatus(
     if (picked?.orcaSessionId) remember(dshModelBySession, picked.orcaSessionId, ctxRes.dshModel)
   }
 
-  ws.helperTarget = await resolveHelperTargetInfo(ws, agents, {
+  const helperTarget = await resolveHelperTargetInfo(ws, agents, {
     remote,
     localDir: remote ? null : dirPath
   })
   if (seq !== ws.refreshSeq) return
+  ws.helperTarget = helperTarget
 
   if (targetKey === focusedWorkspaceId) broadcastState(orca)
   return { key: targetKey, seq, picked }
@@ -1760,10 +1757,12 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
 
   orca.settings.onDidChange(async () => {
     try {
+      const settings = await orca.settings.get()
+      // A panel save may have already applied the model while settings were loading.
       const prevHelperModel = config.helperModel
-      applySettings(await orca.settings.get())
+      applySettings(settings)
       if (prevHelperModel !== config.helperModel && focusedWorkspaceId) {
-        await refreshWorkspaceStatus(orca, { targetKey: focusedWorkspaceId })
+        await refreshWorkspaceStatus(orca, { targetKey: focusedWorkspaceId, changed: true })
       } else {
         broadcastState(orca)
       }
@@ -1972,6 +1971,44 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
       }
     }
     return { ok: true, message }
+  })
+
+  orca.panels.handle('suggest.listHelperModels', async (input) => {
+    const key = readStringField(input, 'expectedWorkspaceKey')
+    const switched = { ok: false, models: [], message: '工作区已切换，请刷新模型列表' }
+    if (!key || key !== focusedWorkspaceId) return switched
+    try {
+      // workspace.changed publishes the new key before its location has been resolved.
+      const ws = getWs(key)
+      if (!ws.helperTarget) await refreshWorkspaceStatus(orca, { targetKey: key })
+      if (key !== focusedWorkspaceId) return switched
+      if (!ws.helperTarget) {
+        return { ok: false, models: [], message: '工作区尚未就绪，请刷新模型列表' }
+      }
+      if (ws.helperTarget.unavailableReason) {
+        return { ok: false, models: [], message: ws.helperTarget.unavailableReason }
+      }
+      const response = await execOrcaJson<{
+        ok?: boolean
+        error?: string | { code?: string; message?: string }
+        result?: { models?: unknown }
+      }>(['agent', 'models', '--agent', 'dsh', '--worktree', key], 15000)
+      if (key !== focusedWorkspaceId) return switched
+      if (response?.ok === false || !Array.isArray(response?.result?.models)) {
+        const error = response?.error
+        const detail = typeof error === 'string' ? error : error?.message || error?.code
+        throw new Error(detail || 'invalid agent models response')
+      }
+      const models = dshModelOptions(response.result?.models)
+      return { ok: true, models, message: models.length ? '' : 'DSH 没有返回模型，可自定义输入' }
+    } catch (err) {
+      if (key !== focusedWorkspaceId) return switched
+      const failure = err as { killed?: boolean; code?: string | number; stderr?: string }
+      const code = failure?.killed ? 'timeout' : failure?.code ?? 'error'
+      const detail = failure?.stderr || (err instanceof Error ? err.message : String(err))
+      orca.log(`helper dsh models failed (${code}): ${sanitizeLine(detail, 120)}`)
+      return { ok: false, models: [], message: '无法获取 DSH 模型，请刷新或自定义输入' }
+    }
   })
 
   orca.panels.handle('suggest.sendHelper', async (input) => {
@@ -2386,7 +2423,7 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
       if (!nextHelperPrompts) return { ok: false, message: '轻量会话指令格式不正确' }
     }
 
-    const nextHelperModel = hasHelperModel ? sanitizeLine(rec!.helperModel as string, 80) : null
+    const nextHelperModel = hasHelperModel ? parseHelperModel(rec!.helperModel) : null
 
     try {
       if (nextPrompts !== null) {
@@ -2413,7 +2450,7 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
         ws.helperTarget = null
       }
       if (focusedWorkspaceId) {
-        await refreshWorkspaceStatus(orca, { targetKey: focusedWorkspaceId })
+        await refreshWorkspaceStatus(orca, { targetKey: focusedWorkspaceId, changed: true })
       } else {
         broadcastState(orca)
       }

@@ -6,8 +6,11 @@ import * as zlib from 'node:zlib'
 import { queryReadonlyRows, resolveOrcaAppDataDir } from './orca-active-tab'
 import {
   type ContextCategoryItem,
+  type HelperModelOption,
+  HELPER_MODEL_MAX_LENGTH,
   estimateInput,
   requestUsage,
+  sanitizeLine,
   toFiniteNumber,
   toNonNegInt,
   toNonNegNum,
@@ -778,6 +781,23 @@ export function parseDshModelSpec(raw: unknown): DshModelSpec | null {
     return model ? { provider, model } : null
   }
   return null
+}
+
+/** Normalize Orca's DSH catalog IDs to the same specs used by matching and launch. */
+export function dshModelOptions(models: unknown): HelperModelOption[] {
+  if (!Array.isArray(models)) return []
+  const options = new Map<string, HelperModelOption>()
+  for (const item of models) {
+    const spec = parseDshModelSpec(item?.id)
+    if (!spec) continue
+    const { provider, model } = spec
+    const value = provider ? `${provider}/${model}` : model
+    // A shortened ID would select a different model.
+    if (value !== sanitizeLine(value, HELPER_MODEL_MAX_LENGTH) || options.has(value)) continue
+    const name = (typeof item.label === 'string' && sanitizeLine(item.label, 100)) || model
+    options.set(value, { value, label: provider ? `${provider} · ${name}` : name })
+  }
+  return [...options.values()]
 }
 
 /**

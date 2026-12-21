@@ -88,6 +88,8 @@ export type WorkspaceSessionItem = {
   active: boolean
 }
 
+export type HelperModelOption = { value: string; label: string }
+
 export type HelperTargetSessionItem = {
   orcaSessionId: string
   label: string
@@ -116,6 +118,7 @@ export type PanelSnapshot = {
   stats: PredictionStats | null
   quickPrompts: string[]
   helperQuickPrompts: string[]
+  helperModel: string
   helperTarget: HelperTargetInfo | null
   workspace: WorkspaceGitStatus | null
   pinned: string[]
@@ -136,6 +139,7 @@ export const DEFAULT_MODEL = 'qw38'
 export const DEFAULT_QUICK_PROMPTS = ['继续', '先给方案别改代码', '跑测试验证', '总结本次改动']
 export const DEFAULT_HELPER_QUICK_PROMPTS = ['检查改动并 commit', '推送当前分支 (push)']
 export const DEFAULT_HELPER_MODEL = 'omlx/qw38'
+export const HELPER_MODEL_MAX_LENGTH = 256
 
 export function isRemoteWritePrompt(prompt: string): boolean {
   return /\b(?:push|force|reset|rebase|tag|deploy|publish)\b|推送|强推|发版|发布/i.test(prompt)
@@ -184,6 +188,7 @@ export function createEmptySnapshot(
     stats: null,
     quickPrompts: [...quickPrompts],
     helperQuickPrompts: [...helperQuickPrompts],
+    helperModel: DEFAULT_HELPER_MODEL,
     helperTarget: null,
     workspace: null,
     pinned: [],

@@ -32,6 +32,8 @@ import {
   DEFAULT_HELPER_MODEL,
   DEFAULT_HELPER_QUICK_PROMPTS,
   DEFAULT_QUICK_PROMPTS,
+  HELPER_MODEL_MAX_LENGTH,
+  type HelperModelOption,
   type HelperTargetInfo,
   type ModelSettingsInfo,
   type PanelSnapshot,
@@ -51,7 +53,11 @@ type QuickEditorState = {
   open: boolean
   draft: string
   addTarget: 'active' | 'helper'
-  helperModel: string
+  customModel: string | null
+  models: HelperModelOption[]
+  modelsWorkspaceKey: string | null
+  loadingModels: boolean
+  modelNotice: string
   saving: boolean
   notice: string
 }
@@ -80,7 +86,11 @@ const quickEditor = atom<QuickEditorState>({
   open: false,
   draft: '',
   addTarget: 'active',
-  helperModel: DEFAULT_HELPER_MODEL,
+  customModel: null,
+  models: [],
+  modelsWorkspaceKey: null,
+  loadingModels: false,
+  modelNotice: '',
   saving: false,
   notice: ''
 })
@@ -111,11 +121,13 @@ let helperConfirmTimer: ReturnType<typeof setTimeout> | null = null
 let lastAppliedHandoffDraftId = 0
 
 function applyIncomingSnapshot(snap: PanelSnapshot): void {
+  const workspaceChanged = read(state).workspaceKey !== snap.workspaceKey
   if (snap.handoffDraft && snap.handoffDraft.id > lastAppliedHandoffDraftId) {
     lastAppliedHandoffDraftId = snap.handoffDraft.id
     set(draft, snap.handoffDraft.text)
   }
   set(state, snap)
+  if (workspaceChanged && read(quickEditor).open) void loadHelperModels(snap.workspaceKey)
 }
 
 function makeActionKey(s: PanelSnapshot): string {
@@ -584,10 +596,105 @@ async function handleSelectHelperSession(s: PanelSnapshot, val: string): Promise
   }
 }
 
+let modelRequestId = 0
+
+async function loadHelperModels(key: string | null): Promise<void> {
+  const id = ++modelRequestId
+  const sameWorkspace = key && key === read(quickEditor).modelsWorkspaceKey
+  patchQuickEditor({
+    ...(sameWorkspace ? {} : { models: [], modelsWorkspaceKey: key }),
+    loadingModels: !!key,
+    modelNotice: key ? '' : '请先打开工作区'
+  })
+  if (!key) return
+  try {
+    const res = (await plugin.request('suggest.listHelperModels', {
+      expectedWorkspaceKey: key
+    })) as { ok?: boolean; models: HelperModelOption[]; message: string }
+    if (id !== modelRequestId) return
+    if (!Array.isArray(res?.models)) throw new Error()
+    patchQuickEditor({
+      ...(res.ok === false ? {} : { models: res.models }),
+      loadingModels: false,
+      modelNotice: res.message
+    })
+  } catch {
+    if (id === modelRequestId) {
+      patchQuickEditor({ loadingModels: false, modelNotice: '无法获取 DSH 模型，请刷新或自定义输入' })
+    }
+  }
+}
+
 async function handleSaveHelperModel(raw: string): Promise<void> {
-  const clean = raw.trim()
-  const ok = await persistQuickPrompts({ helperModel: clean }, '轻量会话模型已保存')
-  if (ok) patchQuickEditor({ helperModel: clean })
+  const ok = await persistQuickPrompts({ helperModel: raw.trim() }, '轻量会话模型已保存')
+  if (ok) patchQuickEditor({ customModel: null })
+}
+
+function HelperModelPicker(s: PanelSnapshot): OrcaNode {
+  const qe = read(quickEditor)
+  const current = s.helperModel ?? s.helperTarget?.model ?? DEFAULT_HELPER_MODEL
+  const options = [{ value: 'model:', label: 'DSH 默认模型' }]
+  if (current && !qe.models.some((m) => m.value === current)) {
+    options.push({ value: `model:${current}`, label: `当前 · ${current}` })
+  }
+  for (const m of qe.models) options.push({ value: `model:${m.value}`, label: m.label })
+  options.push({ value: 'custom', label: '自定义输入…' })
+
+  return (
+    <Stack gap="xs">
+      <Row gap="xs" align="end">
+        <Box grow>
+          <Select
+            label="轻量模型 (DSH)"
+            value={qe.customModel === null ? `model:${current}` : 'custom'}
+            options={options}
+            disabled={qe.saving}
+            onChange={(value) => {
+              if (value === 'custom') patchQuickEditor({ customModel: current, notice: '' })
+              else if (value === `model:${current}`) patchQuickEditor({ customModel: null, notice: '' })
+              else if (value.startsWith('model:')) void handleSaveHelperModel(value.slice(6))
+            }}
+          />
+        </Box>
+        <IconButton
+          icon="refresh"
+          label="刷新 DSH 模型列表"
+          size="sm"
+          variant="outline"
+          disabled={qe.loadingModels || !s.workspaceKey || qe.saving}
+          onPress={() => void loadHelperModels(s.workspaceKey)}
+        />
+      </Row>
+      {qe.loadingModels ? <Text muted size="xs">正在获取 DSH 模型…</Text> : null}
+      {qe.modelNotice ? <Text size="xs" tone="warning">{qe.modelNotice}</Text> : null}
+      {qe.customModel !== null ? (
+        <Row gap="xs" align="end">
+          <Box grow>
+            <Input
+              label="自定义模型 ID"
+              value={qe.customModel}
+              placeholder="omlx/qw38（留空用 DSH 默认）"
+              maxLength={HELPER_MODEL_MAX_LENGTH}
+              disabled={qe.saving}
+              onChange={(v) => patchQuickEditor({ customModel: v })}
+              onSubmit={(v) => void handleSaveHelperModel(v)}
+            />
+          </Box>
+          <Button
+            size="xs"
+            variant="outline"
+            disabled={qe.saving}
+            onPress={() => void handleSaveHelperModel(qe.customModel ?? '')}
+          >
+            保存
+          </Button>
+        </Row>
+      ) : null}
+      {s.helperTarget?.mode === 'pinned' ? (
+        <Text muted size="xs">当前已指定会话，切回「自动匹配」后才会使用所选模型。</Text>
+      ) : null}
+    </Stack>
+  )
 }
 
 async function handleAddQuickPrompt(raw: string): Promise<void> {
@@ -1002,7 +1109,7 @@ function getHelperDispatchMeta(
   const helperPinnedMissing = helperTarget?.mode === 'pinned' && !helperTarget.resolvedSessionId
   const helperDisabled =
     isBusy || s.quasiCompacting || !s.workspaceKey || helperUnavailable || helperPinnedMissing
-  const shortModel = formatShortHelperModel(helperTarget?.model ?? DEFAULT_HELPER_MODEL)
+  const shortModel = formatShortHelperModel(s.helperModel ?? helperTarget?.model ?? DEFAULT_HELPER_MODEL)
   const destDesc = helperTarget?.unavailableReason
     ? helperTarget.unavailableReason
     : helperTarget?.resolvedSessionId
@@ -1046,10 +1153,7 @@ function QuickPromptsCard(props: {
       ? { text: '会话已关闭', tone: 'warning' }
       : helperTarget?.resolvedSessionId
         ? {
-            text:
-              helperTarget.mode === 'pinned'
-                ? `→ ${helperTarget.resolvedLabel}`
-                : `→ ${formatShortHelperModel(helperTarget.model || 'DSH')}`,
+            text: `→ ${helperTarget.mode === 'pinned' ? helperTarget.resolvedLabel : shortModel}`,
             tone: 'accent'
           }
         : { text: `新建 ${shortModel}`, tone: 'neutral' }
@@ -1068,7 +1172,7 @@ function QuickPromptsCard(props: {
   const dshOptions: Array<{ value: string; label: string; disabled?: boolean }> = [
     {
       value: 'auto',
-      label: `自动匹配（${(helperTarget?.model ?? qe.helperModel).trim() || 'DSH 默认'}）`
+      label: `自动匹配（${(s.helperModel ?? helperTarget?.model ?? DEFAULT_HELPER_MODEL).trim() || 'DSH 默认'}）`
     },
     ...(helperTarget?.dshSessions ?? []).map((item) => ({
       value: item.orcaSessionId,
@@ -1117,13 +1221,9 @@ function QuickPromptsCard(props: {
               patchQuickEditor({
                 open: next,
                 notice: '',
-                ...(next
-                  ? {
-                      draft: '',
-                      helperModel: helperTarget?.model ?? DEFAULT_HELPER_MODEL
-                    }
-                  : {})
+                ...(next ? { draft: '', customModel: null } : {})
               })
+              if (next) void loadHelperModels(s.workspaceKey)
             }}
           />
         </Row>
@@ -1250,27 +1350,7 @@ function QuickPromptsCard(props: {
           </Box>
           <Separator />
           <Stack gap="xs">
-            <Row gap="xs" align="end">
-              <Box grow>
-                <Input
-                  label="轻量模型 (DSH)"
-                  value={qe.helperModel}
-                  placeholder="omlx/qw38（留空用 DSH 默认）"
-                  maxLength={80}
-                  disabled={qe.saving}
-                  onChange={(v) => patchQuickEditor({ helperModel: v })}
-                  onSubmit={(v) => void handleSaveHelperModel(v)}
-                />
-              </Box>
-              <Button
-                size="xs"
-                variant="outline"
-                disabled={qe.saving}
-                onPress={() => void handleSaveHelperModel(qe.helperModel)}
-              >
-                保存
-              </Button>
-            </Row>
+            {HelperModelPicker(s)}
             <Select
               label="当前工作区轻量会话"
               value={selectValue}
