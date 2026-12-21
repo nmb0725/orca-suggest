@@ -3,6 +3,7 @@ import { existsSync, readdirSync, readFileSync, realpathSync, statSync } from 'n
 import { homedir } from 'node:os'
 import { join } from 'node:path'
 import * as zlib from 'node:zlib'
+import { queryReadonlyRows, resolveOrcaAppDataDir } from './orca-active-tab'
 import {
   type ContextCategoryItem,
   estimateInput,
@@ -35,6 +36,7 @@ const LOCAL_PROVIDERS = new Set([
   'llamacpp'
 ])
 const SESSION_FILE_RE = /^session(?:\.v\d+)?\.jsonl(?:\.zstd)?$/i
+const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i
 
 export const DSH_SUMMARY_REQUEST_PROMPT = [
   '请立即为当前会话生成一份高密度「交接摘要」，用于无缝迁移到全新的干净上下文继续工作。',
@@ -547,6 +549,8 @@ export function parseDshJsonlContent(text: string): {
         data.message && typeof data.message === 'object'
           ? (data.message as Record<string, unknown>)
           : data
+      const source = msg.source as { kind?: string; reset?: boolean } | undefined
+      if (source?.kind === 'system-prompt' && source.reset === true) weights.系统提示词 = 0
       weights.系统提示词 += estimateContentTokens(msg.content)
       continue
     }
@@ -603,11 +607,14 @@ export function parseDshJsonlContent(text: string): {
 
     if (evType === 'compaction/summary') {
       compactions++
+      usedTokens = 0
+      weights.系统提示词 = 0
       weights.工具结果 = 0
       weights.用户消息 = 0
       weights.历史回复 = 0
       weights.压缩摘要 = estimateContentTokens(data.summary)
       latestUsage = null
+      lastTtftMs = null
       continue
     }
 
@@ -651,13 +658,14 @@ export function parseDshJsonlContent(text: string): {
     }
   }
 
-  if (usedTokens <= 0) {
+  // Keep the session identity while waiting, so callers never try an older transcript.
+  if (usedTokens <= 0 && !compactions) {
     return { isSubagent, parsed: null }
   }
 
   const usedPercent =
-    maxTokens > 0 ? Math.round((usedTokens / maxTokens) * 1000) / 10 : null
-  const freeTokens = maxTokens > 0 ? Math.max(0, maxTokens - usedTokens) : null
+    maxTokens > 0 && latestUsage ? Math.round((usedTokens / maxTokens) * 1000) / 10 : null
+  const freeTokens = maxTokens > 0 && latestUsage ? Math.max(0, maxTokens - usedTokens) : null
 
   const cached = toNonNegInt(latestUsage?.cacheReadTokens)
   const written = toNonNegInt(latestUsage?.cacheWriteTokens) ?? 0
@@ -732,4 +740,88 @@ export function buildHandoffPrompt(summary: string, sourceTitle?: string | null)
     summary.trim(),
     '</HANDOFF_SUMMARY>'
   ].join('\n')
+}
+
+export type DshModelSpec = {
+  provider: string
+  model: string
+}
+
+/**
+ * Parse a DSH model spec from Orca SQLite JSON (`["omlx","qw38"]`), a 2-tuple array,
+ * slash format (`omlx/qw38`), or bare model ID (`qw38`).
+ */
+export function parseDshModelSpec(raw: unknown): DshModelSpec | null {
+  let value: unknown = raw
+  if (typeof value === 'string') {
+    const trimmed = value.trim()
+    if (!trimmed) return null
+    if (trimmed.startsWith('[') || trimmed.startsWith('{')) {
+      try {
+        value = JSON.parse(trimmed) as unknown
+      } catch {
+        return null
+      }
+    } else {
+      const slashIdx = trimmed.indexOf('/')
+      if (slashIdx >= 0) {
+        const provider = trimmed.slice(0, slashIdx).trim()
+        const model = trimmed.slice(slashIdx + 1).trim()
+        return model ? { provider, model } : null
+      }
+      return { provider: '', model: trimmed }
+    }
+  }
+  if (Array.isArray(value) && value.length >= 2) {
+    const provider = typeof value[0] === 'string' ? value[0].trim() : ''
+    const model = typeof value[1] === 'string' ? value[1].trim() : ''
+    return model ? { provider, model } : null
+  }
+  return null
+}
+
+/**
+ * Match a DSH session's model spec against a configured helper model (`provider/model` or bare `model`).
+ * An empty `configured` string matches any DSH chat session.
+ */
+export function matchesDshHelperModel(
+  actual: DshModelSpec | null | undefined,
+  configured: string
+): boolean {
+  const want = configured.trim().toLowerCase()
+  if (!want) return true
+  if (!actual?.model) return false
+  const slashIdx = want.indexOf('/')
+  if (slashIdx >= 0) {
+    const wantProv = want.slice(0, slashIdx).trim()
+    const wantModel = want.slice(slashIdx + 1).trim()
+    if (!wantModel) return false
+    return actual.provider.toLowerCase() === wantProv && actual.model.toLowerCase() === wantModel
+  }
+  return actual.model.toLowerCase() === want
+}
+
+/**
+ * Batch-read configured DSH `options.model` specs from Orca's local session DB (read-only).
+ */
+export async function readDshSessionModels(
+  sessionIds: string[]
+): Promise<Map<string, DshModelSpec | null>> {
+  const out = new Map<string, DshModelSpec | null>()
+  const uniqueIds = [...new Set(sessionIds.map((id) => id.trim()).filter((id) => UUID_RE.test(id)))]
+  if (uniqueIds.length === 0) return out
+  const db = join(resolveOrcaAppDataDir(), 'agent-session-domain.db')
+  if (!existsSync(db)) return out
+  const quoted = uniqueIds.map((id) => `'${id}'`).join(', ')
+  const rows = await queryReadonlyRows(
+    db,
+    `SELECT session_id, json_extract(record_json, '$.options.model') AS model_json
+     FROM agent_session_records
+     WHERE session_id IN (${quoted})`
+  ).catch(() => [])
+  for (const row of rows) {
+    if (typeof row?.session_id !== 'string') continue
+    out.set(row.session_id, parseDshModelSpec(row.model_json))
+  }
+  return out
 }

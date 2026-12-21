@@ -19,15 +19,22 @@ import {
   DSH_SUMMARY_REQUEST_PROMPT,
   buildHandoffPrompt,
   extractHandoffSummary,
-  isOrcaBotDir
+  formatDshModelLabel,
+  isOrcaBotDir,
+  matchesDshHelperModel,
+  readDshSessionModels
 } from './dsh-context'
 import { readActiveTabSnapshot, watchActiveTabChanges } from './orca-active-tab'
 import {
   type ContextAction,
   type ConversationContextUsage,
   DEFAULT_BASE_URL,
+  DEFAULT_HELPER_MODEL,
+  DEFAULT_HELPER_QUICK_PROMPTS,
   DEFAULT_MODEL,
   DEFAULT_QUICK_PROMPTS,
+  type HelperTargetInfo,
+  type HelperTargetSessionItem,
   type ModelSettingsInfo,
   type PanelSnapshot,
   type PredictionErrorKind,
@@ -40,6 +47,7 @@ import {
   computeStatusBarView,
   createEmptySnapshot,
   formatNetworkError,
+  formatShortHelperModel,
   normalizeHttpBaseUrl,
   parseSuggestionsFromContent,
   sanitizeLine,
@@ -134,6 +142,8 @@ type PluginConfig = {
   apiKey: string
   configuredApiKey: string
   quickPrompts: string[]
+  helperQuickPrompts: string[]
+  helperModel: string
 }
 
 type RefreshOptions = {
@@ -165,6 +175,10 @@ type WorkspaceState = {
   lastDshModel: DshModelRef | null
   quasiCompacting: boolean
   handoffDraft: { id: number; text: string } | null
+  pinnedHelperSessionId: string | null
+  autoHelperSessionId: string | null
+  helperTarget: HelperTargetInfo | null
+  helperDispatching: boolean
   pinned: string[]
   pendingTimer: ReturnType<typeof setTimeout> | null
   postActionTimer: ReturnType<typeof setTimeout> | null
@@ -183,7 +197,9 @@ const config: PluginConfig = {
   model: DEFAULT_MODEL,
   apiKey: resolveApiKey(''),
   configuredApiKey: '',
-  quickPrompts: [...DEFAULT_QUICK_PROMPTS]
+  quickPrompts: [...DEFAULT_QUICK_PROMPTS],
+  helperQuickPrompts: [...DEFAULT_HELPER_QUICK_PROMPTS],
+  helperModel: DEFAULT_HELPER_MODEL
 }
 
 const workspaces = new Map<string, WorkspaceState>()
@@ -191,6 +207,7 @@ const cacheBySession = new Map<string, CachedEntry>()
 const emptyDedupeByTarget = new Map<string, string>()
 const terminalIdByPane = new Map<string, string>()
 const dshModelBySession = new Map<string, DshModelRef>()
+const dshOptionsCache = new Map<string, DshModelRef | null>()
 
 function remember<T>(map: Map<string, T>, key: string, value: T, limit = 128): void {
   map.delete(key)
@@ -225,6 +242,10 @@ function getWs(key: string): WorkspaceState {
       lastDshModel: null,
       quasiCompacting: false,
       handoffDraft: null,
+      pinnedHelperSessionId: null,
+      autoHelperSessionId: null,
+      helperTarget: null,
+      helperDispatching: false,
       pinned: [],
       pendingTimer: null,
       postActionTimer: null,
@@ -314,6 +335,27 @@ function parseQuickPrompts(raw: unknown): string[] {
   return items.length > 0 ? items : [...DEFAULT_QUICK_PROMPTS]
 }
 
+function parseHelperQuickPrompts(raw: unknown): string[] {
+  if (raw === undefined || raw === null) return [...DEFAULT_HELPER_QUICK_PROMPTS]
+  if (typeof raw !== 'string' || !raw.trim()) return []
+  const seen = new Set<string>()
+  const items: string[] = []
+  for (const part of raw.trim().split(/[|\n｜]+/)) {
+    const line = sanitizeLine(part, 80)
+    if (line && !seen.has(line)) {
+      seen.add(line)
+      items.push(line)
+      if (items.length >= 12) break
+    }
+  }
+  return items
+}
+
+function parseHelperModel(raw: unknown): string {
+  if (raw === undefined || raw === null || typeof raw !== 'string') return DEFAULT_HELPER_MODEL
+  return sanitizeLine(raw, 80)
+}
+
 function applySettings(raw: Record<string, JsonValue> | null | undefined): void {
   const baseUrl =
     typeof raw?.baseUrl === 'string' && raw.baseUrl.trim()
@@ -332,11 +374,19 @@ function applySettings(raw: Record<string, JsonValue> | null | undefined): void 
       if (ws.status === 'loading' || ws.status === 'ready') ws.status = 'idle'
     }
   }
+  const helperModel = parseHelperModel(raw?.helperModel)
+  if (config.helperModel !== helperModel) {
+    for (const ws of workspaces.values()) {
+      ws.helperTarget = null
+    }
+  }
   config.baseUrl = baseUrl
   config.model = model
   config.configuredApiKey = configuredKey
   config.apiKey = apiKey
   config.quickPrompts = parseQuickPrompts(raw?.quickPrompts)
+  config.helperQuickPrompts = parseHelperQuickPrompts(raw?.helperQuickPrompts)
+  config.helperModel = helperModel
 }
 
 async function execOrcaJson<T>(args: string[], timeoutMs = 8000): Promise<T> {
@@ -600,10 +650,176 @@ function applySelection(key: string, selection: Awaited<ReturnType<typeof pickAc
   ws.activeSessionId = nextId
 }
 
+async function getDshSessionModelsCached(
+  dshChats: AgentListItem[]
+): Promise<Map<string, DshModelRef | null>> {
+  const result = new Map<string, DshModelRef | null>()
+  if (dshChats.length === 0) return result
+
+  const missing: AgentListItem[] = []
+  for (const item of dshChats) {
+    const id = item.orcaSessionId
+    if (!id) continue
+    const cacheKey = `${id}:${item.updatedAt ?? 0}`
+    if (dshOptionsCache.has(cacheKey)) {
+      result.set(id, dshOptionsCache.get(cacheKey) ?? dshModelBySession.get(id) ?? null)
+    } else {
+      missing.push(item)
+    }
+  }
+
+  if (missing.length > 0) {
+    const fetched = await readDshSessionModels(missing.map((item) => item.orcaSessionId!))
+    for (const item of missing) {
+      const id = item.orcaSessionId!
+      const cacheKey = `${id}:${item.updatedAt ?? 0}`
+      const dbSpec = fetched.get(id) ?? null
+      remember(dshOptionsCache, cacheKey, dbSpec)
+      result.set(id, dbSpec ?? dshModelBySession.get(id) ?? null)
+    }
+  }
+
+  return result
+}
+
+async function resolveHelperTargetInfo(
+  ws: WorkspaceState,
+  agents: AgentListItem[],
+  options: { remote: boolean; localDir: string | null }
+): Promise<HelperTargetInfo> {
+  const model = config.helperModel
+  const mode: 'auto' | 'pinned' = ws.pinnedHelperSessionId ? 'pinned' : 'auto'
+  const unavailableReason = options.remote
+    ? '远程工作区暂不支持轻量会话快捷发送'
+    : isOrcaBotDir(options.localDir)
+      ? 'Bot 工作区不支持后台轻量会话'
+      : ''
+
+  const dshChats = agents
+    .filter(
+      (a) =>
+        a.kind === 'chat' &&
+        a.agent?.trim().toLowerCase() === 'dsh' &&
+        (!a.hostId || a.hostId === 'local') &&
+        Boolean(a.orcaSessionId)
+    )
+    .sort((a, b) => (b.updatedAt ?? 0) - (a.updatedAt ?? 0))
+
+  const modelsMap = await getDshSessionModelsCached(dshChats)
+  const dshSessions: HelperTargetSessionItem[] = dshChats.map((a) => {
+    const id = a.orcaSessionId!
+    const modelRef = modelsMap.get(id) ?? null
+    return {
+      orcaSessionId: id,
+      label: formatSessionChipLabel('dsh', a.title),
+      modelLabel: modelRef ? formatDshModelLabel(modelRef.provider, modelRef.model) : '',
+      state: a.state ?? 'done'
+    }
+  })
+
+  if (unavailableReason) {
+    return {
+      model,
+      mode,
+      pinnedSessionId: ws.pinnedHelperSessionId,
+      resolvedSessionId: null,
+      resolvedLabel: '',
+      resolvedState: null,
+      dshSessions,
+      unavailableReason
+    }
+  }
+
+  if (ws.pinnedHelperSessionId) {
+    const found = dshChats.find((a) => a.orcaSessionId === ws.pinnedHelperSessionId)
+    if (!found) {
+      return {
+        model,
+        mode: 'pinned',
+        pinnedSessionId: ws.pinnedHelperSessionId,
+        resolvedSessionId: null,
+        resolvedLabel: '指定会话已关闭',
+        resolvedState: null,
+        dshSessions,
+        unavailableReason: ''
+      }
+    }
+    return {
+      model,
+      mode: 'pinned',
+      pinnedSessionId: ws.pinnedHelperSessionId,
+      resolvedSessionId: found.orcaSessionId!,
+      resolvedLabel: formatSessionChipLabel('dsh', found.title),
+      resolvedState: found.state ?? null,
+      dshSessions,
+      unavailableReason: ''
+    }
+  }
+
+  const matching = dshChats.filter((a) => matchesDshHelperModel(modelsMap.get(a.orcaSessionId!), model))
+  if (matching.length === 0) {
+    ws.autoHelperSessionId = null
+    return {
+      model,
+      mode: 'auto',
+      pinnedSessionId: null,
+      resolvedSessionId: null,
+      resolvedLabel: model ? `后台新建 · ${formatShortHelperModel(model)}` : '后台新建 · DSH',
+      resolvedState: null,
+      dshSessions,
+      unavailableReason: ''
+    }
+  }
+
+  const existingAuto = ws.autoHelperSessionId
+    ? matching.find((a) => a.orcaSessionId === ws.autoHelperSessionId)
+    : undefined
+  const nonActiveMatching = matching.filter((a) => a.orcaSessionId !== ws.activeSessionId)
+  const picked =
+    existingAuto ??
+    nonActiveMatching.find((a) => a.state !== 'working') ??
+    nonActiveMatching[0] ??
+    matching[0]
+  ws.autoHelperSessionId = picked.orcaSessionId!
+
+  return {
+    model,
+    mode: 'auto',
+    pinnedSessionId: null,
+    resolvedSessionId: picked.orcaSessionId!,
+    resolvedLabel: formatSessionChipLabel('dsh', picked.title),
+    resolvedState: picked.state ?? null,
+    dshSessions,
+    unavailableReason: ''
+  }
+}
+
+function extractLaunchedSessionId(resp: unknown): string | null {
+  if (!resp || typeof resp !== 'object') return null
+  const result = (resp as { result?: Record<string, unknown> }).result
+  if (!result || typeof result !== 'object') return null
+  const outcome = result.outcome as Record<string, unknown> | undefined
+  const launch = result.launch as Record<string, unknown> | undefined
+  const launchOutcome = launch?.outcome as Record<string, unknown> | undefined
+  const candidates = [
+    outcome?.handle,
+    launchOutcome?.handle,
+    result.orcaSessionId,
+    result.sessionId,
+    launch?.orcaSessionId
+  ]
+  for (const cand of candidates) {
+    if (typeof cand !== 'string') continue
+    const clean = cand.trim().replace(/^orca_session_id:/i, '').trim()
+    if (clean) return clean
+  }
+  return null
+}
+
 function snapshotFor(key: string | null): PanelSnapshot {
   if (!key) {
     return {
-      ...createEmptySnapshot(config.model, config.quickPrompts),
+      ...createEmptySnapshot(config.model, config.quickPrompts, config.helperQuickPrompts),
       modKey: MOD_KEY,
       baseUrl: config.baseUrl,
       errorKind: null
@@ -612,7 +828,7 @@ function snapshotFor(key: string | null): PanelSnapshot {
   const ws = workspaces.get(key)
   if (!ws) {
     return {
-      ...createEmptySnapshot(config.model, config.quickPrompts),
+      ...createEmptySnapshot(config.model, config.quickPrompts, config.helperQuickPrompts),
       workspaceKey: key,
       modKey: MOD_KEY,
       baseUrl: config.baseUrl,
@@ -629,6 +845,8 @@ function snapshotFor(key: string | null): PanelSnapshot {
     notice: ws.notice,
     stats: ws.cache?.stats ?? null,
     quickPrompts: [...config.quickPrompts],
+    helperQuickPrompts: [...config.helperQuickPrompts],
+    helperTarget: ws.helperTarget,
     workspace: ws.gitStatus,
     pinned: [...ws.pinned],
     contextUsage: ws.contextUsage,
@@ -896,6 +1114,12 @@ async function readWorkspaceStatus(
     ws.lastDshModel = ctxRes.dshModel
     if (picked?.orcaSessionId) remember(dshModelBySession, picked.orcaSessionId, ctxRes.dshModel)
   }
+
+  ws.helperTarget = await resolveHelperTargetInfo(ws, agents, {
+    remote,
+    localDir: remote ? null : dirPath
+  })
+  if (seq !== ws.refreshSeq) return
 
   if (targetKey === focusedWorkspaceId) broadcastState(orca)
   return { key: targetKey, seq, picked }
@@ -1536,8 +1760,13 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
 
   orca.settings.onDidChange(async () => {
     try {
+      const prevHelperModel = config.helperModel
       applySettings(await orca.settings.get())
-      broadcastState(orca)
+      if (prevHelperModel !== config.helperModel && focusedWorkspaceId) {
+        await refreshWorkspaceStatus(orca, { targetKey: focusedWorkspaceId })
+      } else {
+        broadcastState(orca)
+      }
     } catch {
       // ignore
     }
@@ -1745,6 +1974,173 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
     return { ok: true, message }
   })
 
+  orca.panels.handle('suggest.sendHelper', async (input) => {
+    const rawText = readStringField(input, 'text')
+    if (!rawText) return { ok: false, message: '内容为空' }
+    const key = readStringField(input, 'expectedWorkspaceKey')
+    if (!key || key !== focusedWorkspaceId) {
+      return { ok: false, message: '当前工作区已切换，请重试' }
+    }
+    const ctx = await orca.host.call('workspace.readContext').catch(() => null)
+    if (ctx?.workspaceId !== key || focusedWorkspaceId !== key) {
+      return { ok: false, message: '当前工作区已切换，请重试' }
+    }
+    const ws = getWs(key)
+    if (ws.quasiCompacting) return { ok: false, message: HANDOFF_BUSY }
+    if (ws.helperDispatching) return { ok: false, message: '轻量会话指令正在派发，请稍候' }
+
+    ws.helperDispatching = true
+    try {
+      const agents = await listWorkspaceAgents(key, 4000, { force: true })
+      const loc = await resolveWorkspaceLocation(orca, key, {
+        agents,
+        cachedDir: ws.localDir,
+        skipWorkspaceListOnCachedDir: true
+      })
+      if (focusedWorkspaceId !== key || ws.quasiCompacting) {
+        return { ok: false, message: '当前工作区已切换，请重试' }
+      }
+      const targetInfo = await resolveHelperTargetInfo(ws, agents, {
+        remote: loc.remote,
+        localDir: loc.remote ? null : loc.dirPath
+      })
+      ws.helperTarget = targetInfo
+
+      if (targetInfo.unavailableReason) {
+        broadcastState(orca)
+        return { ok: false, message: targetInfo.unavailableReason }
+      }
+      if (targetInfo.mode === 'pinned' && !targetInfo.resolvedSessionId) {
+        broadcastState(orca)
+        return {
+          ok: false,
+          message: '指定的轻量会话已关闭，请在常用指令设置中重选或切回自动'
+        }
+      }
+
+      if (targetInfo.resolvedSessionId) {
+        const sessionId = targetInfo.resolvedSessionId
+        invalidateAgentListCache(key)
+        cacheBySession.delete(sessionId)
+        emptyDedupeByTarget.delete(sessionId)
+        const sendResp = await execOrcaJson<{
+          ok?: boolean
+          result?: { status?: string; message?: string }
+        }>(['agent', 'send', `orca_session_id:${sessionId}`, rawText], 15000)
+        if (sendResp?.ok === false || sendResp?.result?.status === 'refused') {
+          throw new Error(sendResp?.result?.message || '轻量会话拒绝接收指令')
+        }
+        if (ws.activeSessionId === sessionId) {
+          ws.cache = null
+          ws.status = 'working'
+          ws.errorKind = null
+          ws.notice = ''
+        }
+        ws.helperTarget = { ...targetInfo, resolvedState: 'working' }
+        if (key === focusedWorkspaceId) broadcastState(orca)
+        const queued = sendResp?.result?.status === 'queued' || targetInfo.resolvedState === 'working'
+        return {
+          ok: true,
+          message: queued
+            ? `已加入轻量会话队列（${targetInfo.resolvedLabel}）`
+            : `已发往轻量会话（${targetInfo.resolvedLabel}）`
+        }
+      }
+
+      const modelArg = targetInfo.model.trim()
+      const launchArgs = [
+        'agent',
+        'launch',
+        '--agent',
+        'dsh',
+        '--worktree',
+        key,
+        '--surface',
+        'chat',
+        ...(modelArg ? ['--model', modelArg] : []),
+        '--prompt',
+        rawText
+      ]
+      let launchResp: Record<string, unknown>
+      try {
+        launchResp = await execOrcaJson<Record<string, unknown>>(launchArgs, 25000)
+        if (launchResp?.ok === false) {
+          const errObj = launchResp.error as { message?: unknown } | string | undefined
+          const errMsg =
+            typeof errObj === 'string'
+              ? errObj
+              : typeof errObj?.message === 'string'
+                ? errObj.message
+                : 'launch failed'
+          throw new Error(errMsg)
+        }
+      } catch (err) {
+        const detail = sanitizeLine(err instanceof Error ? err.message : String(err), 80)
+        orca.log(`helper dsh launch failed (${modelArg || 'default'}): ${detail}`)
+        return {
+          ok: false,
+          message: modelArg
+            ? `拉起轻量会话失败 (${modelArg}): ${detail}`
+            : `拉起轻量会话失败: ${detail}`
+        }
+      }
+
+      const launchedId = extractLaunchedSessionId(launchResp)
+      if (launchedId) {
+        ws.autoHelperSessionId = launchedId
+        ws.helperTarget = {
+          ...targetInfo,
+          resolvedSessionId: launchedId,
+          resolvedState: 'working'
+        }
+      }
+      invalidateAgentListCache(key)
+      if (key === focusedWorkspaceId) broadcastState(orca)
+      setTimeout(() => {
+        if (workspaces.get(key) === ws && focusedWorkspaceId === key && !ws.quasiCompacting) {
+          void refreshWorkspaceStatus(orca, { targetKey: key, forceContext: false })
+        }
+      }, 1500)
+      return {
+        ok: true,
+        message: modelArg
+          ? `已后台拉起轻量会话（${formatShortHelperModel(modelArg)}）并发送`
+          : '已后台拉起 DSH 轻量会话并发送'
+      }
+    } catch (err) {
+      const detail = sanitizeLine(err instanceof Error ? err.message : String(err), 80)
+      return { ok: false, message: `轻量会话发送失败: ${detail}` }
+    } finally {
+      ws.helperDispatching = false
+    }
+  })
+
+  orca.panels.handle('suggest.setHelperSession', async (input) => {
+    const key = readStringField(input, 'expectedWorkspaceKey') || focusedWorkspaceId
+    if (!key || key !== focusedWorkspaceId) {
+      return { ok: false, message: '当前工作区已切换，请重试' }
+    }
+    const rawSessionId = readStringField(input, 'orcaSessionId')
+    const ws = getWs(key)
+    ws.pinnedHelperSessionId = rawSessionId && rawSessionId !== 'auto' ? rawSessionId : null
+    const agents = await listWorkspaceAgents(key, 3000)
+    const loc = await resolveWorkspaceLocation(orca, key, {
+      agents,
+      cachedDir: ws.localDir,
+      skipWorkspaceListOnCachedDir: true
+    })
+    ws.helperTarget = await resolveHelperTargetInfo(ws, agents, {
+      remote: loc.remote,
+      localDir: loc.remote ? null : loc.dirPath
+    })
+    broadcastState(orca)
+    return {
+      ok: true,
+      message: ws.pinnedHelperSessionId ? '已指定当前工作区轻量会话' : '已切回自动匹配轻量会话',
+      snapshot: snapshotFor(key)
+    }
+  })
+
   orca.panels.handle('suggest.contextAction', async (input) => {
     const requestedCommand = readStringField(input, 'command')
     if (requestedCommand !== '/compact' && requestedCommand !== 'dsh-quasi-compact') {
@@ -1940,6 +2336,7 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
     if (readBoolField(input, 'reset')) {
       try {
         await orca.settings.set('quickPrompts', DEFAULT_QUICK_PROMPTS.join('|'))
+        await orca.settings.set('helperQuickPrompts', DEFAULT_HELPER_QUICK_PROMPTS.join('|'))
       } catch (err) {
         return {
           ok: false,
@@ -1947,41 +2344,88 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
         }
       }
       config.quickPrompts = [...DEFAULT_QUICK_PROMPTS]
+      config.helperQuickPrompts = [...DEFAULT_HELPER_QUICK_PROMPTS]
       broadcastState(orca)
       return { ok: true, message: '已恢复默认常用指令', snapshot: snapshotFor(focusedWorkspaceId) }
     }
 
-    const rawPrompts =
-      input && typeof input === 'object' ? (input as Record<string, unknown>).prompts : undefined
-    if (!Array.isArray(rawPrompts)) {
+    const rec = input && typeof input === 'object' ? (input as Record<string, unknown>) : null
+    const hasPrompts = Boolean(rec && 'prompts' in rec && rec.prompts !== undefined)
+    const hasHelperPrompts = Boolean(rec && 'helperPrompts' in rec && rec.helperPrompts !== undefined)
+    const hasHelperModel = Boolean(rec && typeof rec.helperModel === 'string')
+
+    if (!hasPrompts && !hasHelperPrompts && !hasHelperModel) {
       return { ok: false, message: '常用指令格式不正确' }
     }
 
-    const seen = new Set<string>()
-    const cleaned: string[] = []
-    for (const item of rawPrompts) {
-      if (typeof item !== 'string') continue
-      const normalized = sanitizeLine(item.replace(/[|\r\n｜]+/g, ' '), 80)
-      if (!normalized || seen.has(normalized)) continue
-      seen.add(normalized)
-      cleaned.push(normalized)
-      if (cleaned.length >= 12) break
-    }
-    if (cleaned.length === 0) {
-      return { ok: false, message: '至少保留 1 条常用指令' }
+    const sanitizePromptList = (raw: unknown): string[] | null => {
+      if (!Array.isArray(raw)) return null
+      const seen = new Set<string>()
+      const out: string[] = []
+      for (const item of raw) {
+        if (typeof item !== 'string') continue
+        const normalized = sanitizeLine(item.replace(/[|\r\n｜]+/g, ' '), 80)
+        if (!normalized || seen.has(normalized)) continue
+        seen.add(normalized)
+        out.push(normalized)
+        if (out.length >= 12) break
+      }
+      return out
     }
 
+    let nextPrompts: string[] | null = null
+    if (hasPrompts) {
+      nextPrompts = sanitizePromptList(rec!.prompts)
+      if (!nextPrompts) return { ok: false, message: '常用指令格式不正确' }
+      if (nextPrompts.length === 0) return { ok: false, message: '至少保留 1 条当前会话常用指令' }
+    }
+
+    let nextHelperPrompts: string[] | null = null
+    if (hasHelperPrompts) {
+      nextHelperPrompts = sanitizePromptList(rec!.helperPrompts)
+      if (!nextHelperPrompts) return { ok: false, message: '轻量会话指令格式不正确' }
+    }
+
+    const nextHelperModel = hasHelperModel ? sanitizeLine(rec!.helperModel as string, 80) : null
+
     try {
-      await orca.settings.set('quickPrompts', cleaned.join('|'))
+      if (nextPrompts !== null) {
+        await orca.settings.set('quickPrompts', nextPrompts.join('|'))
+      }
+      if (nextHelperPrompts !== null) {
+        await orca.settings.set('helperQuickPrompts', nextHelperPrompts.join('|'))
+      }
+      if (nextHelperModel !== null) {
+        await orca.settings.set('helperModel', nextHelperModel)
+      }
     } catch (err) {
       return {
         ok: false,
         message: `保存失败: ${sanitizeLine(err instanceof Error ? err.message : String(err), 60)}`
       }
     }
-    config.quickPrompts = cleaned
-    broadcastState(orca)
-    return { ok: true, message: '常用指令已更新', snapshot: snapshotFor(focusedWorkspaceId) }
+
+    if (nextPrompts !== null) config.quickPrompts = nextPrompts
+    if (nextHelperPrompts !== null) config.helperQuickPrompts = nextHelperPrompts
+    if (nextHelperModel !== null) {
+      config.helperModel = nextHelperModel
+      for (const ws of workspaces.values()) {
+        ws.helperTarget = null
+      }
+      if (focusedWorkspaceId) {
+        await refreshWorkspaceStatus(orca, { targetKey: focusedWorkspaceId })
+      } else {
+        broadcastState(orca)
+      }
+    } else {
+      broadcastState(orca)
+    }
+
+    return {
+      ok: true,
+      message: hasHelperModel && !hasPrompts && !hasHelperPrompts ? '轻量会话模型已保存' : '常用指令已更新',
+      snapshot: snapshotFor(focusedWorkspaceId)
+    }
   })
 
   orca.panels.handle('suggest.copy', async (input) => {
@@ -2061,6 +2505,7 @@ export function deactivate(): void {
   emptyDedupeByTarget.clear()
   terminalIdByPane.clear()
   dshModelBySession.clear()
+  dshOptionsCache.clear()
   invalidateAgentListCache()
   lastStatusBarKey = ''
   cachedSelfPluginKey = null

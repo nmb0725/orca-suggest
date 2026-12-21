@@ -88,6 +88,24 @@ export type WorkspaceSessionItem = {
   active: boolean
 }
 
+export type HelperTargetSessionItem = {
+  orcaSessionId: string
+  label: string
+  modelLabel: string
+  state: string
+}
+
+export type HelperTargetInfo = {
+  model: string
+  mode: 'auto' | 'pinned'
+  pinnedSessionId: string | null
+  resolvedSessionId: string | null
+  resolvedLabel: string
+  resolvedState: string | null
+  dshSessions: HelperTargetSessionItem[]
+  unavailableReason: string
+}
+
 export type PanelSnapshot = {
   status: WorkspaceStatus
   targetKind: 'chat' | 'terminal' | null
@@ -97,6 +115,8 @@ export type PanelSnapshot = {
   notice: string
   stats: PredictionStats | null
   quickPrompts: string[]
+  helperQuickPrompts: string[]
+  helperTarget: HelperTargetInfo | null
   workspace: WorkspaceGitStatus | null
   pinned: string[]
   contextUsage: ConversationContextUsage | null
@@ -114,6 +134,20 @@ export type PanelSnapshot = {
 export const DEFAULT_BASE_URL = 'http://127.0.0.1:8000/v1'
 export const DEFAULT_MODEL = 'qw38'
 export const DEFAULT_QUICK_PROMPTS = ['继续', '先给方案别改代码', '跑测试验证', '总结本次改动']
+export const DEFAULT_HELPER_QUICK_PROMPTS = ['检查改动并 commit', '推送当前分支 (push)']
+export const DEFAULT_HELPER_MODEL = 'omlx/qw38'
+
+export function isRemoteWritePrompt(prompt: string): boolean {
+  return /\b(?:push|force|reset|rebase|tag|deploy|publish)\b|推送|强推|发版|发布/i.test(prompt)
+}
+
+export function formatShortHelperModel(raw: string): string {
+  const trimmed = raw.trim()
+  if (!trimmed) return 'DSH'
+  const slashIdx = trimmed.indexOf('/')
+  const name = (slashIdx >= 0 ? trimmed.slice(slashIdx + 1) : trimmed).trim() || 'DSH'
+  return name.length <= 16 ? name : `${name.slice(0, 15).trimEnd()}…`
+}
 
 export function createEmptyContextUsage(unavailableReason = ''): ConversationContextUsage {
   return {
@@ -137,7 +171,8 @@ export function createEmptyContextUsage(unavailableReason = ''): ConversationCon
 
 export function createEmptySnapshot(
   model = DEFAULT_MODEL,
-  quickPrompts: readonly string[] = DEFAULT_QUICK_PROMPTS
+  quickPrompts: readonly string[] = DEFAULT_QUICK_PROMPTS,
+  helperQuickPrompts: readonly string[] = DEFAULT_HELPER_QUICK_PROMPTS
 ): PanelSnapshot {
   return {
     status: 'idle',
@@ -148,6 +183,8 @@ export function createEmptySnapshot(
     notice: '',
     stats: null,
     quickPrompts: [...quickPrompts],
+    helperQuickPrompts: [...helperQuickPrompts],
+    helperTarget: null,
     workspace: null,
     pinned: [],
     contextUsage: null,

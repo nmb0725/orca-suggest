@@ -718,7 +718,7 @@ export async function readConversationContextUsage(
                 ? { provider: parsed.provider, model: parsed.model }
                 : undefined
             const usage: ConversationContextUsage = {
-              available: true,
+              available: parsed.usedTokens > 0,
               source: 'dsh',
               modelLabel: parsed.modelLabel || 'DSH',
               usedTokens: parsed.usedTokens,
@@ -733,7 +733,7 @@ export async function readConversationContextUsage(
               models: [],
               categories: parsed.categories,
               estimatedInput: parsed.estimatedInput,
-              unavailableReason: ''
+              unavailableReason: parsed.usedTokens ? '' : '已压缩，等待下一轮回复后更新上下文'
             }
             setCachedSession(cacheKey, { stamp: cand.stamp, usage, dshModel })
             return { usage, dshModel }

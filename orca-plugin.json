@@ -65,6 +65,22 @@
         "type": "string",
         "default": "继续|先给方案别改代码|跑测试验证|总结本次改动",
         "placeholder": "继续|先给方案别改代码|跑测试验证|总结本次改动"
+      },
+      {
+        "key": "helperQuickPrompts",
+        "title": "轻量会话指令 (Helper Quick Prompts)",
+        "description": "用 | 或换行分隔，点击后在后台发往当前工作区的轻量 DSH 会话（不占用主会话上下文）。留空可隐藏轻量分组。",
+        "type": "string",
+        "default": "检查改动并 commit|推送当前分支 (push)",
+        "placeholder": "检查改动并 commit|推送当前分支 (push)"
+      },
+      {
+        "key": "helperModel",
+        "title": "轻量会话模型 (Helper DSH Model)",
+        "description": "轻量会话使用的 DSH 模型（如 omlx/qw38）；自动复用当前工作区匹配模型的 DSH 会话，不存在时后台新建。留空则使用 DSH 默认模型。",
+        "type": "string",
+        "default": "omlx/qw38",
+        "placeholder": "omlx/qw38"
       }
     ],
     "statusBarItems": [

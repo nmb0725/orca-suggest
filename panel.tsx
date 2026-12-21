@@ -14,6 +14,7 @@ import {
   Progress,
   read,
   Row,
+  Select,
   Separator,
   set,
   Spinner,
@@ -28,14 +29,19 @@ import {
   type ContextCategoryItem,
   type ConversationContextUsage,
   DEFAULT_BASE_URL,
+  DEFAULT_HELPER_MODEL,
+  DEFAULT_HELPER_QUICK_PROMPTS,
   DEFAULT_QUICK_PROMPTS,
+  type HelperTargetInfo,
   type ModelSettingsInfo,
   type PanelSnapshot,
   type PredictionStats,
   type TestConnectionResult,
   type WorkspaceGitStatus,
   type WorkspaceSessionItem,
+  formatShortHelperModel,
   getContextHealth,
+  isRemoteWritePrompt,
   createEmptySnapshot
 } from './shared'
 
@@ -44,6 +50,8 @@ type QuickEditorState = {
   mode: 'send' | 'draft'
   open: boolean
   draft: string
+  addTarget: 'active' | 'helper'
+  helperModel: string
   saving: boolean
   notice: string
 }
@@ -64,12 +72,15 @@ const state = atom<PanelSnapshot>(createEmptySnapshot())
 const draft = atom('')
 const busy = atom(false)
 const confirmKey = atom('')
+const helperConfirmKey = atom('')
 const copiedText = atom('')
 const toast = atom<ToastState>({ text: '', tone: 'accent' })
 const quickEditor = atom<QuickEditorState>({
   mode: 'send',
   open: false,
   draft: '',
+  addTarget: 'active',
+  helperModel: DEFAULT_HELPER_MODEL,
   saving: false,
   notice: ''
 })
@@ -96,6 +107,7 @@ function patchModelSettings(patch: Partial<ModelSettingsState>): void {
 let feedbackTimer: ReturnType<typeof setTimeout> | null = null
 let copiedTimer: ReturnType<typeof setTimeout> | null = null
 let confirmTimer: ReturnType<typeof setTimeout> | null = null
+let helperConfirmTimer: ReturnType<typeof setTimeout> | null = null
 let lastAppliedHandoffDraftId = 0
 
 function applyIncomingSnapshot(snap: PanelSnapshot): void {
@@ -135,6 +147,29 @@ function armConfirm(key: string): void {
   confirmTimer = setTimeout(() => {
     confirmTimer = null
     set(confirmKey, '')
+  }, 4000)
+}
+
+function makeHelperConfirmKey(workspaceKey: string | null, prompt: string): string {
+  return workspaceKey ? `${workspaceKey}::${prompt}` : ''
+}
+
+function clearHelperConfirm(): void {
+  if (helperConfirmTimer) {
+    clearTimeout(helperConfirmTimer)
+    helperConfirmTimer = null
+  }
+  if (read(helperConfirmKey)) {
+    set(helperConfirmKey, '')
+  }
+}
+
+function armHelperConfirm(key: string): void {
+  clearHelperConfirm()
+  set(helperConfirmKey, key)
+  helperConfirmTimer = setTimeout(() => {
+    helperConfirmTimer = null
+    set(helperConfirmKey, '')
   }, 4000)
 }
 
@@ -191,11 +226,22 @@ export function setup(ctx: PanelContext): void {
           clearConfirm()
         }
       }
+      const currentHelperConfirm = read(helperConfirmKey)
+      if (currentHelperConfirm) {
+        if (
+          payload.quasiCompacting ||
+          !payload.workspaceKey ||
+          !currentHelperConfirm.startsWith(`${payload.workspaceKey}::`)
+        ) {
+          clearHelperConfirm()
+        }
+      }
       applyIncomingSnapshot(payload)
     }),
     {
       dispose: () => {
         clearConfirm()
+        clearHelperConfirm()
         clearFeedbackTimer()
         clearCopiedTimer()
       }
@@ -458,15 +504,17 @@ function handleCopy(text: string): Promise<void> {
 }
 
 async function persistQuickPrompts(
-  nextPrompts: string[],
+  payload: { prompts?: string[]; helperPrompts?: string[]; helperModel?: string },
   okFallbackMsg: string
 ): Promise<boolean> {
   if (read(quickEditor).saving) return false
   patchQuickEditor({ saving: true, notice: '' })
   try {
-    const res = (await plugin.request('suggest.saveQuickPrompts', {
-      prompts: nextPrompts
-    })) as { ok?: boolean; message?: string; snapshot?: unknown }
+    const res = (await plugin.request('suggest.saveQuickPrompts', payload)) as {
+      ok?: boolean
+      message?: string
+      snapshot?: unknown
+    }
     if (res?.ok) {
       if (isPanelSnapshot(res.snapshot)) applyIncomingSnapshot(res.snapshot)
       flashFeedback(res.message || okFallbackMsg)
@@ -482,33 +530,145 @@ async function persistQuickPrompts(
   }
 }
 
+function handleSendHelper(s: PanelSnapshot, prompt: string): Promise<void> {
+  clearConfirm()
+  clearHelperConfirm()
+  const trimmed = prompt.trim()
+  if (!trimmed) return Promise.resolve()
+  return withBusy('轻量会话发送失败', async () => {
+    const res = (await plugin.request('suggest.sendHelper', {
+      expectedWorkspaceKey: s.workspaceKey,
+      text: trimmed
+    })) as { ok?: boolean; message?: string }
+    if (res?.message) flashFeedback(res.message, res.ok === false ? 'warning' : 'accent')
+  })
+}
+
+async function handleSelectHelperSession(s: PanelSnapshot, val: string): Promise<void> {
+  if (read(quickEditor).saving) return
+  patchQuickEditor({ saving: true, notice: '' })
+  try {
+    const res = (await plugin.request('suggest.setHelperSession', {
+      expectedWorkspaceKey: s.workspaceKey,
+      orcaSessionId: val === 'auto' ? '' : val
+    })) as { ok?: boolean; message?: string; snapshot?: unknown }
+    if (res?.ok) {
+      if (isPanelSnapshot(res.snapshot)) applyIncomingSnapshot(res.snapshot)
+      flashFeedback(res.message || '轻量会话已更新')
+    } else {
+      patchQuickEditor({ notice: res?.message || '切换轻量会话失败' })
+    }
+  } catch (err) {
+    patchQuickEditor({ notice: `切换失败: ${err instanceof Error ? err.message : '未知错误'}` })
+  } finally {
+    patchQuickEditor({ saving: false })
+  }
+}
+
+async function handleSaveHelperModel(raw: string): Promise<void> {
+  const clean = raw.trim()
+  const ok = await persistQuickPrompts({ helperModel: clean }, '轻量会话模型已保存')
+  if (ok) patchQuickEditor({ helperModel: clean })
+}
+
 async function handleAddQuickPrompt(raw: string): Promise<void> {
   const clean = raw.replace(/[|\r\n｜]+/g, ' ').replace(/\s+/g, ' ').trim()
   if (!clean) {
     patchQuickEditor({ notice: '请输入指令内容' })
     return
   }
-  const current = read(state).quickPrompts
-  if (current.includes(clean)) {
+  const target = read(quickEditor).addTarget
+  const s = read(state)
+  const list = target === 'helper'
+    ? (Array.isArray(s.helperQuickPrompts) ? s.helperQuickPrompts : DEFAULT_HELPER_QUICK_PROMPTS)
+    : s.quickPrompts
+  if (list.includes(clean)) {
     patchQuickEditor({ notice: '该指令已存在' })
     return
   }
-  if (current.length >= 12) {
+  if (list.length >= 12) {
     patchQuickEditor({ notice: '最多保留 12 条常用指令' })
     return
   }
-  const ok = await persistQuickPrompts([...current, clean], '常用指令已更新')
+  const ok = await persistQuickPrompts(
+    target === 'helper' ? { helperPrompts: [...list, clean] } : { prompts: [...list, clean] },
+    '常用指令已更新'
+  )
   if (ok) patchQuickEditor({ draft: '' })
 }
 
-async function handleRemoveQuickPrompt(targetPrompt: string): Promise<void> {
-  const current = read(state).quickPrompts
-  if (current.length <= 1) {
-    patchQuickEditor({ notice: '至少保留 1 条，或点「恢复默认」' })
+async function handleRemoveQuickPrompt(
+  targetPrompt: string,
+  group: 'active' | 'helper'
+): Promise<void> {
+  const s = read(state)
+  if (group === 'active') {
+    const current = s.quickPrompts
+    if (current.length <= 1) {
+      patchQuickEditor({ notice: '当前会话至少保留 1 条，或点「恢复默认」' })
+      return
+    }
+    await persistQuickPrompts(
+      { prompts: current.filter((item) => item !== targetPrompt) },
+      '已移除常用指令'
+    )
     return
   }
-  const next = current.filter((item) => item !== targetPrompt)
-  await persistQuickPrompts(next, '已移除常用指令')
+  const helper = Array.isArray(s.helperQuickPrompts)
+    ? s.helperQuickPrompts
+    : DEFAULT_HELPER_QUICK_PROMPTS
+  await persistQuickPrompts(
+    { helperPrompts: helper.filter((item) => item !== targetPrompt) },
+    '已移除轻量会话指令'
+  )
+}
+
+async function handleMoveQuickPrompt(
+  targetPrompt: string,
+  from: 'active' | 'helper'
+): Promise<void> {
+  const s = read(state)
+  const active = s.quickPrompts
+  const helper = Array.isArray(s.helperQuickPrompts)
+    ? s.helperQuickPrompts
+    : DEFAULT_HELPER_QUICK_PROMPTS
+  if (from === 'active') {
+    if (active.length <= 1) {
+      patchQuickEditor({ notice: '当前会话至少保留 1 条指令' })
+      return
+    }
+    if (helper.includes(targetPrompt)) {
+      patchQuickEditor({ notice: '轻量会话中已存在该指令' })
+      return
+    }
+    if (helper.length >= 12) {
+      patchQuickEditor({ notice: '轻量会话最多保留 12 条指令' })
+      return
+    }
+    await persistQuickPrompts(
+      {
+        prompts: active.filter((item) => item !== targetPrompt),
+        helperPrompts: [...helper, targetPrompt]
+      },
+      '已移到轻量会话'
+    )
+    return
+  }
+  if (active.includes(targetPrompt)) {
+    patchQuickEditor({ notice: '当前会话中已存在该指令' })
+    return
+  }
+  if (active.length >= 12) {
+    patchQuickEditor({ notice: '当前会话最多保留 12 条指令' })
+    return
+  }
+  await persistQuickPrompts(
+    {
+      prompts: [...active, targetPrompt],
+      helperPrompts: helper.filter((item) => item !== targetPrompt)
+    },
+    '已移到当前会话'
+  )
 }
 
 async function handleResetQuickPrompts(): Promise<void> {
@@ -807,9 +967,76 @@ function ContextCard(props: {
   )
 }
 
-function QuickPromptsCard(props: { s: PanelSnapshot; quickPrompts: string[]; isBusy: boolean }): OrcaNode {
-  const { quickPrompts, isBusy } = props
+function QuickPromptsCard(props: {
+  s: PanelSnapshot
+  quickPrompts: string[]
+  helperQuickPrompts: string[]
+  helperTarget: HelperTargetInfo | null
+  activeHelperConfirmKey: string
+  isBusy: boolean
+}): OrcaNode {
+  const { s, quickPrompts, helperQuickPrompts, helperTarget, activeHelperConfirmKey, isBusy } = props
   const qe = read(quickEditor)
+  const helperUnavailable = Boolean(helperTarget?.unavailableReason)
+  const helperPinnedMissing = helperTarget?.mode === 'pinned' && !helperTarget.resolvedSessionId
+  const helperDisabled =
+    isBusy || s.quasiCompacting || !s.workspaceKey || helperUnavailable || helperPinnedMissing
+  const shortModel = formatShortHelperModel(helperTarget?.model ?? DEFAULT_HELPER_MODEL)
+  const helperBadge: { text: string; tone: 'neutral' | 'accent' | 'warning' } = helperUnavailable
+    ? { text: '暂不可用', tone: 'warning' }
+    : helperPinnedMissing
+      ? { text: '会话已关闭', tone: 'warning' }
+      : helperTarget?.resolvedSessionId
+        ? {
+            text:
+              helperTarget.mode === 'pinned'
+                ? `→ ${helperTarget.resolvedLabel}`
+                : `→ ${formatShortHelperModel(helperTarget.model || 'DSH')}`,
+            tone: 'accent'
+          }
+        : { text: `新建 ${shortModel}`, tone: 'neutral' }
+  const helperHint = helperUnavailable
+    ? ''
+    : helperPinnedMissing
+      ? ''
+      : helperTarget?.resolvedState === 'working'
+        ? '运行中'
+        : helperTarget?.resolvedSessionId
+          ? helperTarget.mode === 'pinned'
+            ? '已指定'
+            : helperTarget.resolvedLabel
+          : ''
+  const destDesc = helperTarget?.unavailableReason
+    ? helperTarget.unavailableReason
+    : helperTarget?.resolvedSessionId
+      ? `发往 ${helperTarget.resolvedLabel}`
+      : `后台新建 DSH（${shortModel}）并发送`
+
+  const dshOptions: Array<{ value: string; label: string; disabled?: boolean }> = [
+    {
+      value: 'auto',
+      label: `自动匹配（${(helperTarget?.model ?? qe.helperModel).trim() || 'DSH 默认'}）`
+    },
+    ...(helperTarget?.dshSessions ?? []).map((item) => ({
+      value: item.orcaSessionId,
+      label: item.modelLabel ? `${item.label} · ${item.modelLabel}` : item.label
+    }))
+  ]
+  const selectValue =
+    helperTarget?.mode === 'pinned' && helperTarget.pinnedSessionId
+      ? helperTarget.pinnedSessionId
+      : 'auto'
+  if (
+    selectValue !== 'auto' &&
+    !dshOptions.some((opt) => opt.value === selectValue)
+  ) {
+    dshOptions.push({
+      value: selectValue,
+      label: '原指定会话（已关闭）',
+      disabled: true
+    })
+  }
+
   return (
     <Box border radius="md" padding="sm" background="card" gap="xs">
       <Row justify="between" align="center" gap="xs">
@@ -834,7 +1061,16 @@ function QuickPromptsCard(props: { s: PanelSnapshot; quickPrompts: string[]; isB
             disabled={isBusy}
             onPress={() => {
               const next = !qe.open
-              patchQuickEditor({ open: next, notice: '', ...(next ? { draft: '' } : {}) })
+              patchQuickEditor({
+                open: next,
+                notice: '',
+                ...(next
+                  ? {
+                      draft: '',
+                      helperModel: helperTarget?.model ?? DEFAULT_HELPER_MODEL
+                    }
+                  : {})
+              })
             }}
           />
         </Row>
@@ -847,7 +1083,11 @@ function QuickPromptsCard(props: { s: PanelSnapshot; quickPrompts: string[]; isB
                 label="新增常用指令"
                 labelHidden
                 value={qe.draft}
-                placeholder="输入新指令，回车或点添加…"
+                placeholder={
+                  qe.addTarget === 'helper'
+                    ? '新增轻量会话指令，回车添加…'
+                    : '输入新指令，回车或点添加…'
+                }
                 maxLength={80}
                 disabled={qe.saving}
                 onChange={(v) => patchQuickEditor({ draft: v })}
@@ -865,23 +1105,127 @@ function QuickPromptsCard(props: { s: PanelSnapshot; quickPrompts: string[]; isB
               添加
             </Button>
           </Row>
-          <Box direction="column" gap="xs" maxHeight={180} scroll="y">
+          <Row gap="xs" align="center">
+            <Text muted size="xs">
+              添加到：
+            </Text>
+            <Button
+              size="xs"
+              variant={qe.addTarget === 'active' ? 'solid' : 'outline'}
+              tone={qe.addTarget === 'active' ? 'accent' : 'neutral'}
+              disabled={qe.saving}
+              onPress={() => patchQuickEditor({ addTarget: 'active', notice: '' })}
+            >
+              当前会话
+            </Button>
+            <Button
+              size="xs"
+              variant={qe.addTarget === 'helper' ? 'solid' : 'outline'}
+              tone={qe.addTarget === 'helper' ? 'accent' : 'neutral'}
+              disabled={qe.saving}
+              onPress={() => patchQuickEditor({ addTarget: 'helper', notice: '' })}
+            >
+              轻量会话
+            </Button>
+          </Row>
+          <Box direction="column" gap="xs" maxHeight={200} scroll="y">
+            <Text muted size="xs">
+              {`当前会话 (${quickPrompts.length}/12)`}
+            </Text>
             {quickPrompts.map((prompt) => (
-              <Row key={prompt} justify="between" align="center" gap="xs">
+              <Row key={`active:${prompt}`} justify="between" align="center" gap="xs">
                 <Text size="xs" truncate>
                   {prompt}
                 </Text>
-                <IconButton
-                  icon="close"
-                  label={`删除 ${prompt}`}
-                  size="xs"
-                  variant="ghost"
-                  disabled={qe.saving}
-                  onPress={() => void handleRemoveQuickPrompt(prompt)}
-                />
+                <Row gap="xs" align="center">
+                  <Button
+                    size="xs"
+                    variant="ghost"
+                    disabled={qe.saving}
+                    tooltip="移到轻量会话分组"
+                    onPress={() => void handleMoveQuickPrompt(prompt, 'active')}
+                  >
+                    →轻量
+                  </Button>
+                  <IconButton
+                    icon="close"
+                    label={`删除 ${prompt}`}
+                    size="xs"
+                    variant="ghost"
+                    disabled={qe.saving}
+                    onPress={() => void handleRemoveQuickPrompt(prompt, 'active')}
+                  />
+                </Row>
               </Row>
             ))}
+            <Separator />
+            <Text muted size="xs">
+              {`轻量会话 (${helperQuickPrompts.length}/12)`}
+            </Text>
+            {helperQuickPrompts.length === 0 ? (
+              <Text muted size="xs">
+                未设置（收起后隐藏轻量分组）
+              </Text>
+            ) : (
+              helperQuickPrompts.map((prompt) => (
+                <Row key={`helper:${prompt}`} justify="between" align="center" gap="xs">
+                  <Text size="xs" truncate>
+                    {prompt}
+                  </Text>
+                  <Row gap="xs" align="center">
+                    <Button
+                      size="xs"
+                      variant="ghost"
+                      disabled={qe.saving}
+                      tooltip="移到当前会话分组"
+                      onPress={() => void handleMoveQuickPrompt(prompt, 'helper')}
+                    >
+                      →当前
+                    </Button>
+                    <IconButton
+                      icon="close"
+                      label={`删除 ${prompt}`}
+                      size="xs"
+                      variant="ghost"
+                      disabled={qe.saving}
+                      onPress={() => void handleRemoveQuickPrompt(prompt, 'helper')}
+                    />
+                  </Row>
+                </Row>
+              ))
+            )}
           </Box>
+          <Separator />
+          <Stack gap="xs">
+            <Row gap="xs" align="end">
+              <Box grow>
+                <Input
+                  label="轻量模型 (DSH)"
+                  value={qe.helperModel}
+                  placeholder="omlx/qw38（留空用 DSH 默认）"
+                  maxLength={80}
+                  disabled={qe.saving}
+                  onChange={(v) => patchQuickEditor({ helperModel: v })}
+                  onSubmit={(v) => void handleSaveHelperModel(v)}
+                />
+              </Box>
+              <Button
+                size="xs"
+                variant="outline"
+                disabled={qe.saving}
+                onPress={() => void handleSaveHelperModel(qe.helperModel)}
+              >
+                保存
+              </Button>
+            </Row>
+            <Select
+              label="当前工作区轻量会话"
+              value={selectValue}
+              options={dshOptions}
+              disabled={qe.saving || !s.workspaceKey}
+              onChange={(val) => void handleSelectHelperSession(s, val)}
+            />
+          </Stack>
           {qe.notice ? (
             <Text size="xs" tone="warning">
               {qe.notice}
@@ -889,7 +1233,7 @@ function QuickPromptsCard(props: { s: PanelSnapshot; quickPrompts: string[]; isB
           ) : null}
           <Row justify="between" align="center" gap="xs">
             <Text muted size="xs">
-              {`共 ${quickPrompts.length}/12 条`}
+              {`共 ${quickPrompts.length + helperQuickPrompts.length} 条`}
             </Text>
             <Row gap="xs" align="center">
               <Button
@@ -912,27 +1256,80 @@ function QuickPromptsCard(props: { s: PanelSnapshot; quickPrompts: string[]; isB
           </Row>
         </Stack>
       ) : (
-        <Row gap="xs" wrap>
-          {quickPrompts.map((prompt) => (
-            <Button
-              key={prompt}
-              size="xs"
-              variant="outline"
-              disabled={isBusy}
-              tooltip={qe.mode === 'send' ? `直接发送：${prompt}` : `填入草稿：${prompt}`}
-              onPress={() => {
-                if (qe.mode === 'send') {
-                  void handleSend(props.s, prompt)
-                } else {
-                  set(draft, prompt)
-                  flashFeedback('已填入底部草稿')
-                }
-              }}
-            >
-              {prompt}
-            </Button>
-          ))}
-        </Row>
+        <Stack gap="xs">
+          <Row gap="xs" wrap>
+            {quickPrompts.map((prompt) => (
+              <Button
+                key={prompt}
+                size="xs"
+                variant="outline"
+                disabled={isBusy}
+                tooltip={qe.mode === 'send' ? `直接发送：${prompt}` : `填入草稿：${prompt}`}
+                onPress={() => {
+                  if (qe.mode === 'send') {
+                    void handleSend(s, prompt)
+                  } else {
+                    set(draft, prompt)
+                    flashFeedback('已填入底部草稿')
+                  }
+                }}
+              >
+                {prompt}
+              </Button>
+            ))}
+          </Row>
+          {helperQuickPrompts.length > 0 ? (
+            <Stack gap="xs">
+              <Separator />
+              <Row justify="between" align="center" gap="xs">
+                <Row gap="xs" align="center">
+                  <Text size="xs" muted>
+                    轻量会话
+                  </Text>
+                  <Badge tone={helperBadge.tone}>{helperBadge.text}</Badge>
+                </Row>
+                {helperHint ? (
+                  <Text muted size="xs" truncate>
+                    {helperHint}
+                  </Text>
+                ) : null}
+              </Row>
+              <Row gap="xs" wrap>
+                {helperQuickPrompts.map((prompt) => {
+                  const key = makeHelperConfirmKey(s.workspaceKey, prompt)
+                  const isConfirming = Boolean(key) && activeHelperConfirmKey === key
+                  const isRemote = isRemoteWritePrompt(prompt)
+                  return (
+                    <Button
+                      key={prompt}
+                      size="xs"
+                      icon={isConfirming ? 'warning' : 'zap'}
+                      variant={isConfirming ? 'solid' : 'outline'}
+                      tone={isConfirming ? 'warning' : 'accent'}
+                      disabled={helperDisabled}
+                      tooltip={
+                        isConfirming
+                          ? `再次点击将${destDesc}：${prompt}`
+                          : isRemote
+                            ? `两步确认后${destDesc}：${prompt}`
+                            : `${destDesc}：${prompt}`
+                      }
+                      onPress={() => {
+                        if (isRemote && !isConfirming) {
+                          armHelperConfirm(key)
+                          return
+                        }
+                        void handleSendHelper(s, prompt)
+                      }}
+                    >
+                      {isConfirming ? `确认: ${prompt}` : prompt}
+                    </Button>
+                  )
+                })}
+              </Row>
+            </Stack>
+          ) : null}
+        </Stack>
       )}
     </Box>
   )
@@ -1317,11 +1714,15 @@ export default function Panel() {
   const s = read(state)
   const isBusy = read(busy)
   const activeConfirmKey = read(confirmKey)
+  const activeHelperConfirmKey = read(helperConfirmKey)
 
   const quickPrompts =
     Array.isArray(s.quickPrompts) && s.quickPrompts.length > 0
       ? s.quickPrompts
       : DEFAULT_QUICK_PROMPTS
+  const helperQuickPrompts = Array.isArray(s.helperQuickPrompts)
+    ? s.helperQuickPrompts
+    : DEFAULT_HELPER_QUICK_PROMPTS
   const pinned = Array.isArray(s.pinned) ? s.pinned : []
 
   return (
@@ -1335,7 +1736,14 @@ export default function Panel() {
           isBusy,
           activeConfirmKey
         })}
-        {QuickPromptsCard({ s, quickPrompts, isBusy })}
+        {QuickPromptsCard({
+          s,
+          quickPrompts,
+          helperQuickPrompts,
+          helperTarget: s.helperTarget ?? null,
+          activeHelperConfirmKey,
+          isBusy
+        })}
         {PinnedCard({ s, pinned, targetKind: s.targetKind, isBusy })}
       </Stack>
 
