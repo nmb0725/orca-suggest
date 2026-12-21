@@ -22,11 +22,17 @@ Never leave the panel to reconfigure: press ⚙ beside "Next prediction" to open
 
 ### 常用指令内嵌管理 / Inline quick-prompt management
 
-「常用指令」卡片右上角 ⚙ 可直接在面板内增删指令(上限 12 条,自动同步到 Orca 插件设置,可一键恢复默认);卡片顶部可在「点按直发 / 点按填草稿」两种模式间切换。
+「常用指令」卡片右上角 ⚙ 可直接在面板内增删指令(每组上限 12 条,自动同步到 Orca 插件设置,可一键恢复默认);卡片顶部可在「点按直发 / 点按填草稿」两种模式间切换。
 
-Press ⚙ on the Quick Prompts card to add or remove prompts inside the panel (up to 12, synced to the plugin settings, one click to restore defaults). Toggle the card between "tap to send" and "tap to fill draft" modes.
+Press ⚙ on the Quick Prompts card to add or remove prompts inside the panel (up to 12 per group, synced to the plugin settings, one click to restore defaults). Toggle the card between "tap to send" and "tap to fill draft" modes.
 
 ![常用指令内嵌管理](docs/screenshots/quick-prompts.png)
+
+### 轻量会话指令:后台 DSH 会话代跑 / Helper quick prompts run in a background DSH session
+
+「常用指令」卡片新增「轻量会话」分组:指令一键发往**当前工作区匹配的后台 DSH 会话**,不占用主会话上下文。后台会话按模型规格(如 `omlx/qw38`)自动定位,不存在时后台新建,也可在下拉框里钉住指定会话;涉及远程写入的指令(推送 / 发布 / 强推等)需**两步确认**(4 秒窗口)才会发送。新增设置 `helperQuickPrompts`(指令列表)与 `helperModel`(后台会话模型)。
+
+A new "Helper" group on the Quick Prompts card: one tap dispatches the prompt to a **background DSH session** matching the current workspace — the main session's context stays untouched. The session is resolved by model spec (e.g. `omlx/qw38`), created on demand if missing, or pinned to a specific session via a picker. Prompts that touch remote writes (push / publish / force-push …) require a **two-step confirm** (4-second window) before dispatching. New settings: `helperQuickPrompts` and `helperModel`.
 
 ### 预测卡片增强:草稿编辑、备选夹、快捷采纳 / Richer prediction cards
 
@@ -43,6 +49,7 @@ Every prediction supports **send / edit-as-draft / copy / pin**. Pinned items li
 - **零位移反馈**:toast / 状态提示不再引起布局跳动。Zero-shift feedback: status toasts no longer cause layout jitter.
 - **性能**:缓存 Agent/工作区查询、AGY 上下文进程内解析。Cached agent/workspace lookups and in-process AGY context parsing.
 - **底部状态栏入口**:任务栏底部常驻「💡 预测」一键直达面板，平时保持精简，在断连或上下文 ≥80% 时自动高亮提示。Persistent "💡 预测" status-bar shortcut opens the panel directly; stays minimal when idle and highlights on disconnect or ≥80% context usage.
+- **压缩后显示更准**:DSH 会话压缩后显示「等待下一轮」而非过期 token 用量;压缩 / 系统提示重置后权重与百分比清零。Compacted DSH sessions now show "waiting for next turn" instead of stale token usage; weights and percentages reset after compaction or a system-prompt reset.
 
 ## 核心亮点 Highlights
 
@@ -52,6 +59,8 @@ Every prediction supports **send / edit-as-draft / copy / pin**. Pinned items li
   Per-tab context-health cards: token usage and health tiers (healthy / elevated / compact soon / compacting) for every session, an expandable context-composition breakdown, plus AGY `/compact` and the 3-step DSH quasi-compact handoff (summarize → extract → resume in a fresh session).
 - **常用指令内嵌管理**:面板顶部「点按直发 / 点按填草稿」切换,⚙ 内增删指令或恢复默认(上限 12 条,同步至 Orca 插件设置)。
   Manage quick prompts inside the panel: send/draft toggle, add or remove entries, restore defaults — synced to plugin settings.
+- **轻量会话指令**:常用指令可发往工作区匹配模型的后台 DSH 会话,与主会话并行不互扰;远程写入指令两步确认。
+  Helper quick prompts dispatch to a background DSH session matching the workspace model — runs alongside the main session without touching its context; remote-write prompts require a two-step confirm.
 - **完全本地推理**:兼容任意 OpenAI 兼容服务(Ollama、LM Studio、OMLX 等),地址 / 模型 / Key 全部可在面板内修改,推理不出本机。
   Works with any OpenAI-compatible server (Ollama, LM Studio, OMLX, …); everything is editable in-panel and all inference stays local.
 - **跨平台支持**:macOS / Windows / Linux。Cross-platform: macOS / Windows / Linux.
@@ -88,11 +97,13 @@ Every prediction supports **send / edit-as-draft / copy / pin**. Pinned items li
 | `model` | 预测用模型 ID / Model ID used for predictions | `qw38` |
 | `apiKey` | 可选;留空自动读取本机 `OMLX_API_KEY`,免鉴权服务(如 Ollama)留空即可 / Optional; falls back to local `OMLX_API_KEY`; leave empty for auth-free servers (e.g. Ollama) | 空 empty |
 | `quickPrompts` | 快捷指令,用 `\|` 或换行分隔(也可直接在面板内管理) / Quick prompts, separated by `\|` or newlines (also editable in-panel) | `继续\|先给方案别改代码\|跑测试验证\|总结本次改动` |
+| `helperQuickPrompts` | 轻量会话指令,用 `\|` 或换行分隔;留空隐藏轻量分组(也可在面板内管理) / Helper quick prompts, separated by `\|` or newlines; empty hides the helper group (also editable in-panel) | `检查改动并 commit\|推送当前分支 (push)` |
+| `helperModel` | 轻量会话使用的 DSH 模型(如 `omlx/qw38`);留空用 DSH 默认模型 / DSH model for helper sessions (e.g. `omlx/qw38`); empty falls back to the DSH default | `omlx/qw38` |
 
 ## 项目结构 Structure
 
-- `worker.ts` — 插件主进程:预测请求、设置读写、连接测试、准压缩接力、跨平台 CLI 与剪贴板 / Worker: predictions, settings, connection test, quasi-compact handoff, cross-platform CLI & clipboard
-- `panel.tsx` — 侧边栏面板 UI(预测列表、内嵌模型设置、常用指令编辑、会话 tab、上下文健康卡片) / Sidebar panel UI: prediction cards, inline model settings, quick-prompt editor, session tabs, context-health cards
+- `worker.ts` — 插件主进程:预测请求、设置读写、连接测试、准压缩接力、轻量会话调度、跨平台 CLI 与剪贴板 / Worker: predictions, settings, connection test, quasi-compact handoff, helper-session dispatch, cross-platform CLI & clipboard
+- `panel.tsx` — 侧边栏面板 UI(预测列表、内嵌模型设置、常用指令与轻量会话分组、会话 tab、上下文健康卡片) / Sidebar panel UI: prediction cards, inline model settings, quick-prompt & helper groups, session tabs, context-health cards
 - `context-readers.ts` / `dsh-context.ts` — 各 Agent(AGY / DSH 等)上下文与 token 用量采集 / Per-agent (AGY / DSH …) context & token-usage collection
 - `orca-active-tab.ts` — 活动标签页跟踪(优先 `node:sqlite`,回退 `sqlite3` CLI) / Active-tab tracking (`node:sqlite` first, `sqlite3` CLI fallback)
 - `shared.ts` — 共享类型、容错解析与错误分类/校验工具 / Shared types, tolerant parsing, error classification & validation
