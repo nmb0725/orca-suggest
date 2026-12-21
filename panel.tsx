@@ -375,7 +375,11 @@ async function handleContextAction(
   clearConfirm()
   await withBusy('操作失败', async () => {
     flashFeedback('')
-    const res = await plugin.request('suggest.contextAction', { command: action.command })
+    const res = await plugin.request('suggest.contextAction', {
+      command: action.command,
+      expectedWorkspaceKey: workspaceKey,
+      expectedSessionId: activeSessionId
+    })
     const msg = readMessageField(res)
     if (msg) flashFeedback(msg)
   })
@@ -394,12 +398,14 @@ function handleSelectSession(orcaSessionId: string): Promise<void> {
   })
 }
 
-function handleSend(text: string, clearDraft = false, unpin = false): Promise<void> {
+function handleSend(s: PanelSnapshot, text: string, clearDraft = false, unpin = false): Promise<void> {
   clearConfirm()
   const trimmed = text.trim()
   if (!trimmed) return Promise.resolve()
   return withBusy('发送失败', async () => {
     const res = (await plugin.request('suggest.send', {
+      expectedWorkspaceKey: s.workspaceKey,
+      expectedSessionId: s.activeSessionId,
       text: trimmed,
       ...(unpin ? { unpin: true } : {})
     })) as { ok?: boolean; message?: string }
@@ -828,7 +834,7 @@ function ContextCard(props: {
   )
 }
 
-function QuickPromptsCard(props: { quickPrompts: string[]; isBusy: boolean }): OrcaNode {
+function QuickPromptsCard(props: { s: PanelSnapshot; quickPrompts: string[]; isBusy: boolean }): OrcaNode {
   const { quickPrompts, isBusy } = props
   const qe = read(quickEditor)
   return (
@@ -943,7 +949,7 @@ function QuickPromptsCard(props: { quickPrompts: string[]; isBusy: boolean }): O
               tooltip={qe.mode === 'send' ? `直接发送：${prompt}` : `填入草稿：${prompt}`}
               onPress={() => {
                 if (qe.mode === 'send') {
-                  void handleSend(prompt, false)
+                  void handleSend(props.s, prompt)
                 } else {
                   set(draft, prompt)
                   flashFeedback('已填入底部草稿')
@@ -960,6 +966,7 @@ function QuickPromptsCard(props: { quickPrompts: string[]; isBusy: boolean }): O
 }
 
 function PinnedCard(props: {
+  s: PanelSnapshot
   pinned: string[]
   targetKind: 'chat' | 'terminal' | null
   isBusy: boolean
@@ -1001,7 +1008,7 @@ function PinnedCard(props: {
                     variant="outline"
                     icon={targetKind === 'terminal' ? 'terminal' : 'play'}
                     disabled={isBusy}
-                    onPress={() => void handleSend(item, false, true)}
+                    onPress={() => void handleSend(props.s, item, false, true)}
                   >
                     {targetKind === 'terminal' ? '填入' : '发送'}
                   </Button>
@@ -1217,7 +1224,7 @@ function PredictionSection(props: {
                     tone="accent"
                     icon={s.targetKind === 'terminal' ? 'terminal' : 'play'}
                     disabled={isBusy}
-                    onPress={() => void handleSend(text, false)}
+                    onPress={() => void handleSend(s, text)}
                   >
                     {s.targetKind === 'terminal' ? '填入草稿' : '发送'}
                   </Button>
@@ -1302,7 +1309,7 @@ function PredictionSection(props: {
           value={draftValue}
           placeholder={`点卡片「编辑」可在这里改两字再发（${modKey}+Enter 发送）`}
           onChange={(v) => set(draft, v)}
-          onSubmit={(v) => void handleSend(v, true)}
+          onSubmit={(v) => void handleSend(s, v, true)}
         />
         <Row justify="between" align="center" gap="xs">
           <Text
@@ -1318,7 +1325,7 @@ function PredictionSection(props: {
             variant="outline"
             icon="play"
             disabled={isBusy || !draftValue.trim()}
-            onPress={() => void handleSend(draftValue, true)}
+            onPress={() => void handleSend(s, draftValue, true)}
           >
             发送草稿
           </Button>
@@ -1355,8 +1362,8 @@ export default function Panel() {
           isBusy,
           activeConfirmKey
         })}
-        {QuickPromptsCard({ quickPrompts, isBusy })}
-        {PinnedCard({ pinned, targetKind: s.targetKind, isBusy })}
+        {QuickPromptsCard({ s, quickPrompts, isBusy })}
+        {PinnedCard({ s, pinned, targetKind: s.targetKind, isBusy })}
       </Stack>
 
       {PredictionSection({ s, pinnedSet: new Set(pinned), isBusy })}

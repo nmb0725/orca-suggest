@@ -59,6 +59,7 @@ const WORKSPACE_SESSION_SQL = [
 export type ActiveTabSnapshot = {
   activeWorktreeId: string | null
   activeSessionByWorktree: Map<string, string>
+  focusedTabByWorktree: Map<string, string>
 }
 
 type TabGroupRecord = {
@@ -183,7 +184,8 @@ async function queryWorkspaceSessionRows(dbPath: string): Promise<SqliteRow[]> {
 export async function readActiveTabSnapshot(force = false): Promise<ActiveTabSnapshot> {
   const empty: ActiveTabSnapshot = {
     activeWorktreeId: null,
-    activeSessionByWorktree: new Map<string, string>()
+    activeSessionByWorktree: new Map<string, string>(),
+    focusedTabByWorktree: new Map<string, string>()
   }
   const profileDir = resolveActiveProfileDir()
   const dbPath = profileDir ? join(profileDir, 'profile-state.db') : ''
@@ -198,7 +200,7 @@ export async function readActiveTabSnapshot(force = false): Promise<ActiveTabSna
   try {
     rows = await queryWorkspaceSessionRows(dbPath)
   } catch {
-    return cachedSnapshot ?? empty
+    return force ? empty : cachedSnapshot ?? empty
   }
 
   let activeWorktreeId: string | null = null
@@ -237,6 +239,7 @@ export async function readActiveTabSnapshot(force = false): Promise<ActiveTabSna
     ...unifiedTabsByWorktree.keys()
   ])
   const activeSessionByWorktree = new Map<string, string>()
+  const focusedTabByWorktree = new Map<string, string>()
 
   for (const wtId of allWorktreeIds) {
     const unifiedTabs = unifiedTabsByWorktree.get(wtId) ?? []
@@ -263,7 +266,13 @@ export async function readActiveTabSnapshot(force = false): Promise<ActiveTabSna
     const activeGroup =
       (activeGroupId ? groups.find((g) => g.id === activeGroupId) : undefined) ?? groups[0]
 
-    let sessionId = extractSessionId(activeGroup?.activeTabId)
+    const activeId = activeGroup?.activeTabId
+    let sessionId = extractSessionId(activeId)
+    // A recent chat is useful for display, but cannot authorize a write.
+    if (activeId) {
+      const tab = tabById.get(activeId)
+      focusedTabByWorktree.set(wtId, sessionId ?? tab?.entityId ?? activeId)
+    }
 
     if (!sessionId && Array.isArray(activeGroup?.recentTabIds)) {
       for (let i = activeGroup.recentTabIds.length - 1; i >= 0; i--) {
@@ -287,7 +296,7 @@ export async function readActiveTabSnapshot(force = false): Promise<ActiveTabSna
     if (sessionId) activeSessionByWorktree.set(wtId, sessionId)
   }
 
-  const snapshot: ActiveTabSnapshot = { activeWorktreeId, activeSessionByWorktree }
+  const snapshot: ActiveTabSnapshot = { activeWorktreeId, activeSessionByWorktree, focusedTabByWorktree }
   if (stamp) {
     cachedStamp = stamp
     cachedSnapshot = snapshot
