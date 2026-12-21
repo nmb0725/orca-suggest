@@ -2,7 +2,7 @@
   "manifestVersion": 2,
   "id": "local-suggest",
   "name": "Local Suggest",
-  "version": "0.2.9",
+  "version": "0.2.10",
   "license": "MIT",
   "description": "Predict your next prompt in a right-sidebar panel using a local OpenAI-compatible model.",
   "engines": {
