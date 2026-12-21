@@ -30,7 +30,8 @@
     ],
     "events": [
       { "on": "agent.status.changed" },
-      { "on": "workspace.changed" }
+      { "on": "workspace.changed" },
+      { "on": "workspace.removed" }
     ],
     "settings": [
       {

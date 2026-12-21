@@ -175,7 +175,7 @@ export async function resolveWorkspaceLocation(
     if (exact.project?.trim()) workspaceName = exact.project.trim()
     else if (!workspaceName && exact.name?.trim()) workspaceName = exact.name.trim()
     if (exact.hostId === 'local' || exact.hostId === null) {
-      if (!dirPath && exact.path && existsSync(exact.path)) dirPath = exact.path
+      if (exact.path) dirPath = existsSync(exact.path) ? exact.path : null
     } else {
       dirPath = null
       remote = true
@@ -238,33 +238,11 @@ function refAgentNameFallback(agents?: AgentListItem[]): string | null {
  * Read Git status and branch telemetry for the workspace using already-fetched context/agents.
  */
 export async function readWorkspaceGitStatus(
-  orca: OrcaWorkerApi,
-  targetKey: string,
-  ctx: {
-    branch?: string
-    displayName?: string
-    terminals?: { id: string; title?: string }[]
-  } | null,
-  options?: {
-    agents?: AgentListItem[]
-    picked?: AgentListItem
-    cachedDir?: string | null
-    resolvedLocation?: ResolvedWorkspaceLocation
-  }
-): Promise<{ status: WorkspaceGitStatus; dirPath: string | null; remote: boolean }> {
+  loc: ResolvedWorkspaceLocation,
+  ctx: { branch?: string; terminals?: { id: string }[] } | null
+): Promise<WorkspaceGitStatus> {
   let branch = ctx?.branch?.trim() || ''
-  const terminalCount = Array.isArray(ctx?.terminals) ? ctx.terminals.length : 0
-
-  const loc =
-    options?.resolvedLocation ??
-    (await resolveWorkspaceLocation(orca, targetKey, {
-      picked: options?.picked,
-      agents: options?.agents,
-      cachedDir: options?.cachedDir,
-      fallbackName: ctx?.displayName?.trim() || '',
-      fallbackBranch: branch
-    }))
-
+  const terminalCount = ctx?.terminals?.length ?? 0
   let isGit = false
   let dirtyTotal = 0
   let staged = 0
@@ -318,21 +296,17 @@ export async function readWorkspaceGitStatus(
   }
 
   return {
-    dirPath: loc.dirPath,
-    remote: loc.remote,
-    status: {
-      workspaceName: loc.workspaceName,
-      branch,
-      isGit,
-      dirtyTotal,
-      staged,
-      modified,
-      untracked,
-      ahead,
-      behind,
-      terminalCount,
-      unavailable
-    }
+    workspaceName: loc.workspaceName,
+    branch,
+    isGit,
+    dirtyTotal,
+    staged,
+    modified,
+    untracked,
+    ahead,
+    behind,
+    terminalCount,
+    unavailable
   }
 }
 

@@ -1,4 +1,5 @@
 import { execFile, spawn } from 'node:child_process'
+import { createHash } from 'node:crypto'
 import { existsSync, readFileSync } from 'node:fs'
 import { homedir } from 'node:os'
 import { dirname, join } from 'node:path'
@@ -6,7 +7,7 @@ import { setTimeout as delay } from 'node:timers/promises'
 import { fileURLToPath } from 'node:url'
 import { promisify } from 'node:util'
 import { readCodexHandle } from './codex-context'
-import type { JsonValue, OrcaWorkerApi, PluginEvents } from 'orca/worker'
+import type { JsonValue, OrcaWorkerApi } from 'orca/worker'
 import {
   type AgentListItem,
   type DshModelRef,
@@ -53,6 +54,7 @@ const REQUEST_TIMEOUT_MS = 8000
 const READ_ENTRY_LIMIT = 40
 const MAX_CONTEXT_MESSAGES = 4
 const MAX_PINNED_ITEMS = 8
+const GIT_STATUS_TTL_MS = 3000
 const CHAT_SESSION_RE = /^structured-agent-session-([^:]+)/
 const ANSI_RE = /\x1B\[[0-?]*[ -/]*[@-~]/g
 const COMPACT_AGENTS = new Set(['antigravity', 'claude', 'codex', 'gemini'])
@@ -134,12 +136,21 @@ type PluginConfig = {
   quickPrompts: string[]
 }
 
+type RefreshOptions = {
+  targetKey?: string
+  forceContext?: boolean
+  changed?: boolean
+  changedTab?: string
+  preloadedAgents?: AgentListItem[]
+}
+
 type WorkspaceState = {
   status: WorkspaceStatus
   errorKind: PredictionErrorKind
   notice: string
   cache: CachedEntry | null
   gitStatus: WorkspaceGitStatus | null
+  gitReadAt: number
   localDir: string | null
   contextUsage: ConversationContextUsage | null
   activeAgent: string | null
@@ -148,6 +159,7 @@ type WorkspaceState = {
   dbActiveTab: string | null
   activePaneKey: string | null
   refreshSeq: number
+  refresh?: { seq: number; promise: ReturnType<typeof readWorkspaceStatus> }
   manualOverride: { orcaSessionId: string; dbActiveAtSet: string | null } | null
   knownWorktreeId: string | null
   lastDshModel: DshModelRef | null
@@ -156,7 +168,8 @@ type WorkspaceState = {
   pinned: string[]
   pendingTimer: ReturnType<typeof setTimeout> | null
   postActionTimer: ReturnType<typeof setTimeout> | null
-  inFlight: AbortController | null
+  reading?: { ctrl: AbortController; seq: number }
+  inFlight: { ctrl: AbortController; dedupeKey: string } | null
 }
 
 let focusedWorkspaceId: string | null = null
@@ -179,6 +192,12 @@ const emptyDedupeByTarget = new Map<string, string>()
 const terminalIdByPane = new Map<string, string>()
 const dshModelBySession = new Map<string, DshModelRef>()
 
+function remember<T>(map: Map<string, T>, key: string, value: T, limit = 128): void {
+  map.delete(key)
+  map.set(key, value)
+  if (map.size > limit) map.delete(map.keys().next().value!)
+}
+
 function targetCacheKey(target: Target): string {
   return target.kind === 'chat' ? target.orcaSessionId : target.orcaSessionId ?? target.terminalId
 }
@@ -192,6 +211,7 @@ function getWs(key: string): WorkspaceState {
       notice: '',
       cache: null,
       gitStatus: null,
+      gitReadAt: 0,
       localDir: null,
       contextUsage: null,
       activeAgent: null,
@@ -302,13 +322,20 @@ function applySettings(raw: Record<string, JsonValue> | null | undefined): void 
   const model =
     typeof raw?.model === 'string' && raw.model.trim() ? raw.model.trim() : DEFAULT_MODEL
   const configuredKey = typeof raw?.apiKey === 'string' ? raw.apiKey.trim() : ''
-  if (config.baseUrl !== baseUrl || config.model !== model) {
+  const apiKey = resolveApiKey(configuredKey)
+  if (config.baseUrl !== baseUrl || config.model !== model || config.apiKey !== apiKey) {
+    cacheBySession.clear()
     emptyDedupeByTarget.clear()
+    for (const ws of workspaces.values()) {
+      cancelPrediction(ws)
+      ws.cache = null
+      if (ws.status === 'loading' || ws.status === 'ready') ws.status = 'idle'
+    }
   }
   config.baseUrl = baseUrl
   config.model = model
   config.configuredApiKey = configuredKey
-  config.apiKey = resolveApiKey(configuredKey)
+  config.apiKey = apiKey
   config.quickPrompts = parseQuickPrompts(raw?.quickPrompts)
 }
 
@@ -326,18 +353,15 @@ const AGENT_LIST_CACHE_TTL_MS = 1500
 const MAX_AGENT_LIST_CACHE_ENTRIES = 32
 const agentListCache = new Map<string, { fetchedAt: number; agents: AgentListItem[] }>()
 const agentListInFlight = new Map<string, Promise<AgentListItem[]>>()
-const agentListGen = new Map<string, number>()
 
 function invalidateAgentListCache(workspaceKey?: string | null): void {
   if (!workspaceKey) {
     agentListCache.clear()
     agentListInFlight.clear()
-    agentListGen.clear()
     return
   }
   const selector = workspaceKey.trim()
   if (!selector) return
-  agentListGen.set(selector, (agentListGen.get(selector) ?? 0) + 1)
   agentListCache.delete(selector)
   agentListInFlight.delete(selector)
 }
@@ -361,21 +385,14 @@ async function listWorkspaceAgents(
     if (pending) return pending
   }
 
-  const startedGen = agentListGen.get(selector) ?? 0
   const req = execOrcaJson<{ result?: { agents?: AgentListItem[] } }>(
     ['agent', 'list', '--worktree', selector],
     timeoutMs
   )
     .then((resp) => {
       const agents = resp.result?.agents ?? []
-      if ((agentListGen.get(selector) ?? 0) === startedGen) {
-        if (agentListCache.has(selector)) {
-          agentListCache.delete(selector)
-        } else if (agentListCache.size >= MAX_AGENT_LIST_CACHE_ENTRIES) {
-          const oldest = agentListCache.keys().next().value
-          if (oldest !== undefined) agentListCache.delete(oldest)
-        }
-        agentListCache.set(selector, { fetchedAt: Date.now(), agents })
+      if (agentListInFlight.get(selector) === req) {
+        remember(agentListCache, selector, { fetchedAt: Date.now(), agents }, MAX_AGENT_LIST_CACHE_ENTRIES)
       }
       return agents
     })
@@ -504,18 +521,26 @@ function clearPostActionTimer(ws: WorkspaceState): void {
   }
 }
 
-function cancelWorkspaceWork(key: string): void {
-  const ws = workspaces.get(key)
-  if (!ws) return
+function clearWorkspaceTimers(ws: WorkspaceState): void {
   clearPostActionTimer(ws)
   if (ws.pendingTimer) {
     clearTimeout(ws.pendingTimer)
     ws.pendingTimer = null
   }
-  if (ws.inFlight) {
-    ws.inFlight.abort()
-    ws.inFlight = null
-  }
+}
+
+function cancelPrediction(ws: WorkspaceState): void {
+  ws.reading?.ctrl.abort()
+  ws.reading = undefined
+  ws.inFlight?.ctrl.abort()
+  ws.inFlight = null
+}
+
+function cancelWorkspaceWork(key: string): void {
+  const ws = workspaces.get(key)
+  if (!ws) return
+  clearWorkspaceTimers(ws)
+  cancelPrediction(ws)
 }
 
 async function readFocus(worktreeId: string | null, key: string, force: boolean) {
@@ -550,6 +575,7 @@ function applySelection(key: string, selection: Awaited<ReturnType<typeof pickAc
     cancelWorkspaceWork(key)
     syncWorkspaceCacheToSession(key, nextId, picked?.state)
     ws.contextUsage = null
+    ws.lastDshModel = null
     ws.notice = ''
   }
   ws.knownWorktreeId = worktreeId
@@ -760,20 +786,46 @@ function broadcastState(orca: OrcaWorkerApi, noticeOverride?: string): void {
 
 async function refreshWorkspaceStatus(
   orca: OrcaWorkerApi,
-  options?: {
-    forceContext?: boolean
-    targetKey?: string
-    preloadedAgents?: AgentListItem[]
-  }
+  options: RefreshOptions = {}
 ) {
-  const targetKey = options?.targetKey ?? focusedWorkspaceId ?? await ensureFocusedWorkspace(orca)
+  const targetKey = options.targetKey ?? focusedWorkspaceId ?? await ensureFocusedWorkspace(orca)
   if (!targetKey) return
   const ws = getWs(targetKey)
+  const previous = ws.refresh
+  if (previous?.seq === ws.refreshSeq && !options.forceContext && !options.changed && !options.changedTab) {
+    return previous.promise
+  }
+
+  // Serialize reads. A burst of changes invalidates all but the last queued pass.
   const seq = ++ws.refreshSeq
-  const forceContext = Boolean(options?.forceContext)
+  const promise = (async () => {
+    await previous?.promise.catch(() => undefined)
+    if (seq === ws.refreshSeq) return readWorkspaceStatus(orca, targetKey, ws, seq, options)
+  })()
+  ws.refresh = { seq, promise }
+  try {
+    return await promise
+  } finally {
+    if (ws.refresh?.seq === seq) ws.refresh = undefined
+  }
+}
+
+async function readWorkspaceStatus(
+  orca: OrcaWorkerApi,
+  targetKey: string,
+  ws: WorkspaceState,
+  seq: number,
+  options: RefreshOptions
+) {
+  const forceContext = Boolean(options.forceContext)
+  const tab = options.changedTab
+  // A newly opened tab may not be in the short-lived list yet.
+  const forceList = forceContext || Boolean(tab && !agentListCache.get(targetKey)?.agents.some(
+    a => a.orcaSessionId === tab || (a.kind === 'terminal' && a.paneKey?.startsWith(tab + ':'))
+  ))
   const [ctx, agents] = await Promise.all([
     orca.host.call('workspace.readContext').catch(() => null),
-    options?.preloadedAgents ?? listWorkspaceAgents(targetKey, 4000, { force: forceContext })
+    options.preloadedAgents ?? listWorkspaceAgents(targetKey, 4000, { force: forceList })
   ])
   if (seq !== ws.refreshSeq) return
   const selection = await pickActiveAgent(targetKey, agents, forceContext)
@@ -799,13 +851,14 @@ async function refreshWorkspaceStatus(
   })
 
   if (seq !== ws.refreshSeq) return
-  const [gitRes, ctxRes] = await Promise.all([
-    readWorkspaceGitStatus(orca, targetKey, focusedCtx, {
-      agents,
-      picked,
-      cachedDir: ws.localDir,
-      resolvedLocation
-    }),
+  const { dirPath, remote, workspaceName } = resolvedLocation
+  const cachedGit = !forceContext && !remote && dirPath && dirPath === ws.localDir &&
+    Date.now() - ws.gitReadAt < GIT_STATUS_TTL_MS && !ws.gitStatus?.unavailable &&
+    (!focusedCtx?.branch || focusedCtx.branch === ws.gitStatus?.branch) ? ws.gitStatus : null
+  const [gitStatus, ctxRes] = await Promise.all([
+    cachedGit
+      ? { ...cachedGit, workspaceName, terminalCount: focusedCtx?.terminals?.length ?? 0 }
+      : readWorkspaceGitStatus(resolvedLocation, focusedCtx),
     readConversationContextUsage(orca, targetKey, {
       picked,
       detectedAgent,
@@ -820,12 +873,12 @@ async function refreshWorkspaceStatus(
   ])
 
   if (seq !== ws.refreshSeq) return
-  if (!gitRes.remote && gitRes.dirPath) ws.localDir = gitRes.dirPath
-  else if (gitRes.remote) ws.localDir = null
+  ws.localDir = remote ? null : dirPath
+  if (!cachedGit) ws.gitReadAt = Date.now()
 
   // A chat can keep its Orca ID through /clear. Never reuse the old thread's prediction.
   const previousThread = ws.contextUsage?.threadId ?? ws.cache?.threadId
-  if (detectedAgent === 'codex' && (previousThread || ws.cache || ws.inFlight) &&
+  if (detectedAgent === 'codex' && (previousThread || ws.cache || ws.inFlight || ws.reading) &&
       previousThread !== ctxRes.usage.threadId) {
     cancelWorkspaceWork(targetKey)
     if (ws.activeSessionId) {
@@ -837,15 +890,15 @@ async function refreshWorkspaceStatus(
     ws.errorKind = null
     ws.notice = ''
   }
-  ws.gitStatus = gitRes.status
+  ws.gitStatus = gitStatus
   ws.contextUsage = ctxRes.usage
   if (ctxRes.dshModel) {
     ws.lastDshModel = ctxRes.dshModel
-    if (picked?.orcaSessionId) dshModelBySession.set(picked.orcaSessionId, ctxRes.dshModel)
+    if (picked?.orcaSessionId) remember(dshModelBySession, picked.orcaSessionId, ctxRes.dshModel)
   }
 
   if (targetKey === focusedWorkspaceId) broadcastState(orca)
-  return { key: targetKey, agents, picked }
+  return { key: targetKey, seq, picked }
 }
 
 async function resolveAgentListTarget(
@@ -905,7 +958,6 @@ async function readConversationContext(
   target: Target
 ): Promise<{
   promptText: string
-  dedupeKey: string
   contextMessages: number | null
 } | null> {
   if (target.orcaSessionId) {
@@ -937,7 +989,6 @@ async function readConversationContext(
 
     return {
       promptText,
-      dedupeKey: `${target.orcaSessionId}:${messages.length}:${latest.text.slice(-120)}`,
       contextMessages: recent.length
     }
   }
@@ -952,7 +1003,6 @@ async function readConversationContext(
     const tail = plain.slice(-1600)
     return {
       promptText: `[终端输出]\n${tail}`,
-      dedupeKey: `${target.terminalId}:${tail.slice(-120)}`,
       contextMessages: null
     }
   }
@@ -1037,10 +1087,13 @@ async function runPrediction(
   const ws = getWs(key)
   if (key !== focusedWorkspaceId || ws.quasiCompacting || !target.orcaSessionId ||
       target.orcaSessionId !== ws.activeSessionId) return false
-  if (ws.inFlight) ws.inFlight.abort()
+  // Multiple consumers of the same workspace snapshot need only one agent read.
+  if (!bypassDedupe && ws.reading?.seq === ws.refreshSeq) return false
+  if (bypassDedupe) cancelPrediction(ws)
+  else ws.reading?.ctrl.abort()
   const ctrl = new AbortController()
   const threadId = ws.contextUsage?.threadId
-  ws.inFlight = ctrl
+  ws.reading = { ctrl, seq: ws.refreshSeq }
 
   try {
     let ctx: Awaited<ReturnType<typeof readConversationContext>> = null
@@ -1061,7 +1114,7 @@ async function runPrediction(
     }
     if (!ctx || ctrl.signal.aborted) {
       if (!ctrl.signal.aborted) {
-        if (!ws.cache?.suggestions.length) {
+        if (!ws.inFlight && !ws.cache?.suggestions.length) {
           ws.status = 'idle'
           ws.errorKind = null
           if (key === focusedWorkspaceId) broadcastState(orca, '')
@@ -1070,21 +1123,29 @@ async function runPrediction(
       return false
     }
 
-    if (ws.activeSessionId !== target.orcaSessionId) return false
+    if (ws.activeSessionId !== target.orcaSessionId || ws.contextUsage?.threadId !== threadId) return false
     const tKey = targetCacheKey(target)
-    if (!bypassDedupe && ws.cache?.dedupeKey === ctx.dedupeKey) {
+    const dedupeKey = createHash('sha256').update(JSON.stringify([
+      target, threadId, config.baseUrl, config.model, ctx.promptText
+    ])).digest('hex')
+    if (!bypassDedupe && ws.inFlight?.dedupeKey === dedupeKey) return false
+    ws.inFlight?.ctrl.abort()
+    ws.inFlight = null
+    if (!bypassDedupe && ws.cache?.dedupeKey === dedupeKey) {
       ws.status = 'ready'
       ws.errorKind = null
       if (key === focusedWorkspaceId) broadcastState(orca, '')
       return false
     }
-    if (!bypassDedupe && emptyDedupeByTarget.get(tKey) === ctx.dedupeKey) {
+    if (!bypassDedupe && emptyDedupeByTarget.get(tKey) === dedupeKey) {
       ws.status = ws.cache?.suggestions.length ? 'ready' : 'idle'
       ws.errorKind = null
       if (key === focusedWorkspaceId) broadcastState(orca, '')
       return false
     }
 
+    ws.reading = undefined
+    ws.inFlight = { ctrl, dedupeKey }
     ws.status = 'loading'
     ws.errorKind = null
     ws.notice = ''
@@ -1097,8 +1158,8 @@ async function runPrediction(
 
     if (suggestions.length === 0) {
       orca.log('predict empty (silent)')
-      emptyDedupeByTarget.set(tKey, ctx.dedupeKey)
-      if (ws.cache && ws.cache.dedupeKey !== ctx.dedupeKey) {
+      remember(emptyDedupeByTarget, tKey, dedupeKey)
+      if (ws.cache && ws.cache.dedupeKey !== dedupeKey) {
         if (target.orcaSessionId && cacheBySession.get(target.orcaSessionId) === ws.cache) {
           cacheBySession.delete(target.orcaSessionId)
         }
@@ -1117,7 +1178,7 @@ async function runPrediction(
       target,
       suggestions,
       index: 0,
-      dedupeKey: ctx.dedupeKey,
+      dedupeKey,
       stats: {
         promptTokens,
         completionTokens,
@@ -1127,7 +1188,7 @@ async function runPrediction(
         durationMs
       }
     }
-    cacheBySession.set(target.orcaSessionId, cacheEntry)
+    remember(cacheBySession, target.orcaSessionId, cacheEntry)
 
     ws.cache = cacheEntry
     ws.status = 'ready'
@@ -1151,28 +1212,28 @@ async function runPrediction(
     }
     return false
   } finally {
-    if (ws.inFlight === ctrl) ws.inFlight = null
+    if (ws.reading?.ctrl === ctrl) ws.reading = undefined
+    if (ws.inFlight?.ctrl === ctrl) ws.inFlight = null
   }
 }
 
 async function refreshActiveWorkspace(
   orca: OrcaWorkerApi,
   bypassDedupe: boolean,
-  preloaded?: { key: string; agents: AgentListItem[]; picked?: AgentListItem },
+  preloaded?: Awaited<ReturnType<typeof readWorkspaceStatus>>,
   allowRetry = false
 ): Promise<boolean> {
-  const current = preloaded ?? await refreshWorkspaceStatus(orca)
+  const current = preloaded ?? await refreshWorkspaceStatus(orca, { forceContext: bypassDedupe })
   if (!current || current.key !== focusedWorkspaceId) return false
-  const { key, picked } = current
+  const { key, seq, picked } = current
   const ws = getWs(key)
-  if (ws.quasiCompacting || ws.activeSessionId !== (picked?.orcaSessionId ?? null)) return false
+  if (seq !== ws.refreshSeq || ws.quasiCompacting || ws.activeSessionId !== (picked?.orcaSessionId ?? null)) return false
   if (picked?.state === 'working') {
     ws.status = 'working'
     ws.errorKind = null
     broadcastState(orca, '')
     return false
   }
-  const seq = ws.refreshSeq
   const target = picked && await resolveAgentListTarget(orca, key, picked, ws.contextUsage?.threadId)
   if (ws.refreshSeq !== seq) return false
   if (!target) {
@@ -1441,7 +1502,7 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
       const ws = getWs(key)
       const { tab } = await readFocus(ws.knownWorktreeId, key, true)
       if (key !== focusedWorkspaceId || !tab || tab === ws.dbActiveTab) return
-      const current = await refreshWorkspaceStatus(orca, { targetKey: key, forceContext: true })
+      const current = await refreshWorkspaceStatus(orca, { targetKey: key, changedTab: tab })
       if (current && !ws.cache?.suggestions.length && current.picked?.state !== 'working') {
         void refreshActiveWorkspace(orca, false, current)
       }
@@ -1494,16 +1555,32 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
     broadcastState(orca)
     if (!nextKey) return
     const ws = getWs(nextKey)
-    void refreshWorkspaceStatus(orca, { targetKey: nextKey }).then(current => {
-      if (current && !ws.cache && !ws.pendingTimer && !ws.inFlight) {
+    void refreshWorkspaceStatus(orca, { targetKey: nextKey, changed: true }).then(current => {
+      if (current && !ws.cache && !ws.pendingTimer && !ws.reading && !ws.inFlight) {
         void refreshActiveWorkspace(orca, false, current)
       }
     })
   })
 
+  orca.events.on('workspace.removed', ({ workspaceId, workspaceListId }) => {
+    for (const key of new Set([workspaceId, workspaceListId])) {
+      if (!key) continue
+      invalidateAgentListCache(key)
+      const ws = workspaces.get(key)
+      if (!ws) continue
+      ws.refreshSeq++
+      cancelWorkspaceWork(key)
+      workspaces.delete(key)
+      if (focusedWorkspaceId === key) {
+        focusedWorkspaceId = null
+        broadcastState(orca)
+      }
+    }
+  })
+
   orca.events.on('agent.status.changed', async (payload) => {
     if (payload.terminalId && !CHAT_SESSION_RE.test(payload.paneKey)) {
-      terminalIdByPane.set(payload.paneKey, payload.terminalId)
+      remember(terminalIdByPane, payload.paneKey, payload.terminalId)
     }
     const focused = await ensureFocusedWorkspace(orca)
     const matchesFocus = focused && (
@@ -1512,16 +1589,16 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
     )
     const key = matchesFocus ? focused : payload.workspaceId ?? payload.workspaceListId
     if (!key) return
-    invalidateAgentListCache(key)
-    const ws = getWs(key)
-    if (ws.quasiCompacting) return
-
     const chatId = payload.paneKey.match(CHAT_SESSION_RE)?.[1]
+    const ws = matchesFocus ? getWs(key) : workspaces.get(key)
+    if (!ws || ws.quasiCompacting) return
     const active = chatId ? chatId === ws.activeSessionId : payload.paneKey === ws.activePaneKey
+    const known = agentListCache.get(key)?.agents.find(a => a.paneKey === payload.paneKey)
+    if (active || !chatId || known?.state !== payload.state) invalidateAgentListCache(key)
     if (!active) {
       if (payload.state === 'working' && chatId) cacheBySession.delete(chatId)
       if (matchesFocus && !ws.activeSessionId) {
-        void refreshWorkspaceStatus(orca, { targetKey: key }).then(current => {
+        void refreshWorkspaceStatus(orca, { targetKey: key, changed: true }).then(current => {
           if (current?.picked?.paneKey === payload.paneKey && payload.state !== 'working') {
             void refreshActiveWorkspace(orca, false, current, true)
           }
@@ -1531,8 +1608,9 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
     }
 
     ws.refreshSeq++
-    cancelWorkspaceWork(key)
+    clearWorkspaceTimers(ws)
     if (payload.state === 'working') {
+      cancelPrediction(ws)
       ws.cache = null
       if (ws.activeSessionId) cacheBySession.delete(ws.activeSessionId)
       ws.status = 'working'
@@ -1562,7 +1640,7 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
     const snap = snapshotFor(key)
     if (key) {
       const ws = getWs(key)
-      if (snap.suggestions.length === 0 && snap.status !== 'loading' && !ws.inFlight) {
+      if (snap.suggestions.length === 0 && snap.status !== 'loading' && !ws.reading && !ws.inFlight) {
         void refreshActiveWorkspace(orca, false)
       } else if (!ws.gitStatus || !ws.contextUsage) {
         void refreshWorkspaceStatus(orca, { targetKey: key })
@@ -1572,8 +1650,7 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
   })
 
   orca.panels.handle('suggest.refresh', async () => {
-    const refreshed = await refreshWorkspaceStatus(orca, { forceContext: true })
-    if (refreshed) await refreshActiveWorkspace(orca, true, refreshed)
+    await refreshActiveWorkspace(orca, true)
     return snapshotFor(focusedWorkspaceId)
   })
 
@@ -1601,7 +1678,6 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
     ws.manualOverride = { orcaSessionId, dbActiveAtSet: tab }
     const current = await refreshWorkspaceStatus(orca, {
       targetKey: wsKey,
-      forceContext: true,
       preloadedAgents: agents
     })
     if (current && !ws.cache?.suggestions.length && targetAgent.state !== 'working') {
