@@ -6,11 +6,17 @@
 
 ![Local Suggest](docs/social-preview.png)
 
-Orca 插件:读取当前会话上下文,在右侧面板用**本地 OpenAI 兼容模型**预测你的下一句回复,并附带多会话上下文健康面板(token 用量、压缩建议)。轻量会话指令由所选 DSH 模型处理，可使用本地或云端服务。
+Orca 插件:读取当前会话上下文,在右侧面板用**本地 OpenAI 兼容模型**预测你的下一句回复,并附带多会话上下文健康面板(token 用量、压缩建议)。轻量会话指令由所选 Agent 的模型处理，可使用本地或云端服务。
 
-An Orca plugin that reads your current session context and **predicts your next reply with a local OpenAI-compatible model** in a right-sidebar panel, alongside a multi-session context-health dashboard (token usage, compaction advice). Helper prompts use the selected DSH model, which may run locally or in the cloud.
+An Orca plugin that reads your current session context and **predicts your next reply with a local OpenAI-compatible model** in a right-sidebar panel, alongside a multi-session context-health dashboard (token usage, compaction advice). Helper prompts use the selected agent’s model, which may run locally or in the cloud.
 
 ## 新功能 What's New(0.2.x)
+
+### 轻量模型 / Helper models
+
+在常用指令设置中选择 Orca 列出的 Agent 和模型。默认跟随 Orca 的默认 Agent，使用该 Agent 的默认模型。仅在打开设置或手动刷新时查询模型。DSH 保留原有匹配方式，其他 Agent 自动复用本次插件运行期间为该配置启动的会话，也可以手动指定会话。
+
+Choose an agent and model in Quick Prompts settings. By default, new chats use Orca’s default agent and its default model. The catalog loads on opening settings or manual refresh. DSH retains model matching. For other agents, automatic reuse is limited to chats started for that selection during the current plugin run. You can also pin an existing chat.
 
 ### 0.2.12 · 轻量会话模型下拉选择 / DSH model picker
 
@@ -36,11 +42,11 @@ Press ⚙ on the Quick Prompts card to add or remove prompts inside the panel (u
 
 ![常用指令内嵌管理（含轻量会话模型选择）](docs/screenshots/quick-prompts.png)
 
-### 轻量会话指令:后台 DSH 会话代跑 / Helper quick prompts run in a background DSH session
+### 轻量会话指令:后台会话代跑 / Helper quick prompts run in a background session
 
-「常用指令」卡片新增「轻量会话」分组:指令一键发往**当前工作区匹配的后台 DSH 会话**,不占用主会话上下文。后台会话按模型规格(如 `omlx/qw38`)自动定位,不存在时后台新建,也可在下拉框里钉住指定会话;涉及远程写入的指令(推送 / 发布 / 强推等)需**两步确认**(4 秒窗口)才会发送。新增设置 `helperQuickPrompts`(指令列表)与 `helperModel`(后台会话模型)。
+「常用指令」卡片新增「轻量会话」分组:指令一键发往**当前工作区匹配的后台会话**,不占用主会话上下文。后台会话按模型规格(如 `omlx/qw38`)自动定位,不存在时后台新建,也可在下拉框里钉住指定会话;涉及远程写入的指令(推送 / 发布 / 强推等)需**两步确认**(4 秒窗口)才会发送。新增设置 `helperQuickPrompts`(指令列表)与 `helperModel`(后台会话模型)。
 
-A new "Helper" group on the Quick Prompts card: one tap dispatches the prompt to a **background DSH session** matching the current workspace — the main session's context stays untouched. The session is resolved by model spec (e.g. `omlx/qw38`), created on demand if missing, or pinned to a specific session via a picker. Prompts that touch remote writes (push / publish / force-push …) require a **two-step confirm** (4-second window) before dispatching. New settings: `helperQuickPrompts` and `helperModel`.
+A new "Helper" group on the Quick Prompts card: one tap dispatches the prompt to a **background session** matching the current workspace — the main session's context stays untouched. The session is resolved by model spec (e.g. `omlx/qw38`), created on demand if missing, or pinned to a specific session via a picker. Prompts that touch remote writes (push / publish / force-push …) require a **two-step confirm** (4-second window) before dispatching. New settings: `helperQuickPrompts` and `helperModel`.
 
 ### 预测卡片增强:草稿编辑、备选夹、快捷采纳 / Richer prediction cards
 
@@ -67,8 +73,8 @@ Every prediction supports **send / edit-as-draft / copy / pin**. Pinned items li
   Per-tab context-health cards: token usage and health tiers (healthy / elevated / compact soon / compacting) for every session, an expandable context-composition breakdown, plus AGY `/compact` and the 3-step DSH quasi-compact handoff (summarize → extract → resume in a fresh session).
 - **常用指令内嵌管理**:面板顶部「点按直发 / 点按填草稿」切换,⚙ 内增删指令或恢复默认(上限 12 条,同步至 Orca 插件设置)。
   Manage quick prompts inside the panel: send/draft toggle, add or remove entries, restore defaults — synced to plugin settings.
-- **轻量会话指令**:常用指令可发往工作区匹配模型的后台 DSH 会话,与主会话并行不互扰;远程写入指令两步确认。
-  Helper quick prompts dispatch to a background DSH session matching the workspace model — runs alongside the main session without touching its context; remote-write prompts require a two-step confirm.
+- **轻量会话指令**:常用指令可发往工作区匹配模型的后台会话,与主会话并行不互扰;远程写入指令两步确认。
+  Helper quick prompts dispatch to a background session matching the workspace model — runs alongside the main session without touching its context; remote-write prompts require a two-step confirm.
 - **本地预测**：兼容 OpenAI 兼容服务（Ollama、LM Studio、OMLX 等），可在面板内修改预测服务地址、模型和 Key。
   Configure a local OpenAI-compatible prediction server (Ollama, LM Studio, OMLX, …), model and API key directly in the panel.
 - **跨平台支持**:macOS / Windows / Linux。Cross-platform: macOS / Windows / Linux.
@@ -106,7 +112,7 @@ Every prediction supports **send / edit-as-draft / copy / pin**. Pinned items li
 | `apiKey` | 可选;留空自动读取本机 `OMLX_API_KEY`,免鉴权服务(如 Ollama)留空即可 / Optional; falls back to local `OMLX_API_KEY`; leave empty for auth-free servers (e.g. Ollama) | 空 empty |
 | `quickPrompts` | 快捷指令,用 `\|` 或换行分隔(也可直接在面板内管理) / Quick prompts, separated by `\|` or newlines (also editable in-panel) | `继续\|先给方案别改代码\|跑测试验证\|总结本次改动` |
 | `helperQuickPrompts` | 轻量会话指令,用 `\|` 或换行分隔;留空隐藏轻量分组(也可在面板内管理) / Helper quick prompts, separated by `\|` or newlines; empty hides the helper group (also editable in-panel) | `检查改动并 commit\|推送当前分支 (push)` |
-| `helperModel` | 轻量会话模型。留空可复用任意 DSH 会话，新建时使用 DSH 默认模型 / Helper model. An empty value allows reuse of any DSH chat and uses the DSH default for new chats. | `omlx/qw38` |
+| `helperModel` | 轻量会话模型 / Helper model。`@default` 跟随 Orca 默认 Agent；`@agent` 用该 Agent 默认模型；`@agent/model` 指定模型；DSH 用 `provider/model`，留空用 DSH 默认 / `@default` follows Orca's default agent; `@agent` uses that agent's default model; `@agent/model` picks a model; DSH accepts `provider/model` or empty for its default | `@default` |
 
 ## 项目结构 Structure
 

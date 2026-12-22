@@ -104,7 +104,7 @@ export type HelperTargetInfo = {
   resolvedSessionId: string | null
   resolvedLabel: string
   resolvedState: string | null
-  dshSessions: HelperTargetSessionItem[]
+  sessions: HelperTargetSessionItem[]
   unavailableReason: string
 }
 
@@ -138,19 +138,89 @@ export const DEFAULT_BASE_URL = 'http://127.0.0.1:8000/v1'
 export const DEFAULT_MODEL = 'qw38'
 export const DEFAULT_QUICK_PROMPTS = ['继续', '先给方案别改代码', '跑测试验证', '总结本次改动']
 export const DEFAULT_HELPER_QUICK_PROMPTS = ['检查改动并 commit', '推送当前分支 (push)']
-export const DEFAULT_HELPER_MODEL = 'omlx/qw38'
+export const DEFAULT_HELPER_MODEL = '@default'
 export const HELPER_MODEL_MAX_LENGTH = 256
 
 export function isRemoteWritePrompt(prompt: string): boolean {
   return /\b(?:push|force|reset|rebase|tag|deploy|publish)\b|推送|强推|发版|发布/i.test(prompt)
 }
 
-export function formatShortHelperModel(raw: string): string {
-  const trimmed = raw.trim()
-  if (!trimmed) return 'DSH'
+export type HelperRoute =
+  | { kind: 'default'; agent: ''; model: '' }
+  | { kind: 'agent'; agent: string; model: string }
+  | { kind: 'dsh'; agent: 'dsh'; model: string }
+  | { kind: 'invalid'; agent: ''; model: '' }
+
+const HELPER_AGENT_RE = /^[A-Za-z0-9][A-Za-z0-9_.-]*$/
+
+export function isHelperAgentName(value: string): boolean {
+  const agent = value.trim().toLowerCase()
+  return HELPER_AGENT_RE.test(agent) && agent !== 'default'
+}
+
+/**
+ * Resolve a saved light-session model setting:
+ * - `@default` follows Orca's default agent and its default model
+ * - `@agent` selects an agent's default model
+ * - `@agent/model` selects a specific model on that agent
+ * - unprefixed `provider/model` or empty string keeps the legacy DSH syntax
+ */
+export function helperRoute(value: string): HelperRoute {
+  const trimmed = value.trim()
+  if (!trimmed) return { kind: 'dsh', agent: 'dsh', model: '' }
+  if (Array.from(trimmed).length > HELPER_MODEL_MAX_LENGTH) {
+    return { kind: 'invalid', agent: '', model: '' }
+  }
+  if (trimmed.toLowerCase() === DEFAULT_HELPER_MODEL) {
+    return { kind: 'default', agent: '', model: '' }
+  }
+  if (trimmed.startsWith('@')) {
+    const match = /^@([^/]+)(?:\/(.+))?$/.exec(trimmed)
+    if (!match) return { kind: 'invalid', agent: '', model: '' }
+    const agent = match[1].trim().toLowerCase()
+    if (!isHelperAgentName(agent)) {
+      return { kind: 'invalid', agent: '', model: '' }
+    }
+    const rawModel = match[2]
+    if (rawModel === undefined) {
+      return agent === 'dsh'
+        ? { kind: 'dsh', agent: 'dsh', model: '' }
+        : { kind: 'agent', agent, model: '' }
+    }
+    const model = rawModel.trim()
+    if (!model || /\s/.test(model) || model.startsWith('/') || model.endsWith('/')) {
+      return { kind: 'invalid', agent: '', model: '' }
+    }
+    return agent === 'dsh'
+      ? { kind: 'dsh', agent: 'dsh', model }
+      : { kind: 'agent', agent, model }
+  }
+  return { kind: 'dsh', agent: 'dsh', model: trimmed }
+}
+
+export function isSupportedHelperModel(value: string): boolean {
+  return helperRoute(value).kind !== 'invalid'
+}
+
+function shortenHelperLabel(text: string): string {
+  return text.length <= 16 ? text : `${text.slice(0, 15).trimEnd()}…`
+}
+
+function formatModelShortName(model: string, fallback: string): string {
+  const trimmed = model.trim()
+  if (!trimmed) return fallback
   const slashIdx = trimmed.indexOf('/')
-  const name = (slashIdx >= 0 ? trimmed.slice(slashIdx + 1) : trimmed).trim() || 'DSH'
-  return name.length <= 16 ? name : `${name.slice(0, 15).trimEnd()}…`
+  const name = (slashIdx >= 0 ? trimmed.slice(slashIdx + 1) : trimmed).trim() || fallback
+  return shortenHelperLabel(name)
+}
+
+export function formatShortHelperModel(raw: string): string {
+  const route = helperRoute(raw)
+  if (route.kind === 'default') return 'Orca 默认'
+  if (route.kind === 'invalid') return '无效模型'
+  if (route.kind === 'dsh') return formatModelShortName(route.model, 'DSH')
+  if (!route.model) return shortenHelperLabel(`${route.agent} 默认`)
+  return formatModelShortName(route.model, route.agent)
 }
 
 export function createEmptyContextUsage(unavailableReason = ''): ConversationContextUsage {

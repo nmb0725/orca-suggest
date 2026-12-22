@@ -620,7 +620,7 @@ async function loadHelperModels(key: string | null): Promise<void> {
     })
   } catch {
     if (id === modelRequestId) {
-      patchQuickEditor({ loadingModels: false, modelNotice: '无法获取 DSH 模型，请刷新或自定义输入' })
+      patchQuickEditor({ loadingModels: false, modelNotice: '无法获取模型，请刷新或自定义输入' })
     }
   }
 }
@@ -633,8 +633,11 @@ async function handleSaveHelperModel(raw: string): Promise<void> {
 function HelperModelPicker(s: PanelSnapshot): OrcaNode {
   const qe = read(quickEditor)
   const current = s.helperModel ?? s.helperTarget?.model ?? DEFAULT_HELPER_MODEL
-  const options = [{ value: 'model:', label: 'DSH 默认模型' }]
-  if (current && !qe.models.some((m) => m.value === current)) {
+  const options = [{ value: `model:${DEFAULT_HELPER_MODEL}`, label: 'Orca 默认' }]
+  if (!current || qe.models.some((m) => !m.value.startsWith('@'))) {
+    options.push({ value: 'model:', label: 'DSH 默认模型' })
+  }
+  if (current && current !== DEFAULT_HELPER_MODEL && !qe.models.some((m) => m.value === current)) {
     options.push({ value: `model:${current}`, label: `当前 · ${current}` })
   }
   for (const m of qe.models) options.push({ value: `model:${m.value}`, label: m.label })
@@ -645,7 +648,7 @@ function HelperModelPicker(s: PanelSnapshot): OrcaNode {
       <Row gap="xs" align="end">
         <Box grow>
           <Select
-            label="轻量模型 (DSH)"
+            label="轻量模型"
             value={qe.customModel === null ? `model:${current}` : 'custom'}
             options={options}
             disabled={qe.saving}
@@ -658,14 +661,14 @@ function HelperModelPicker(s: PanelSnapshot): OrcaNode {
         </Box>
         <IconButton
           icon="refresh"
-          label="刷新 DSH 模型列表"
+          label="刷新模型列表"
           size="sm"
           variant="outline"
           disabled={qe.loadingModels || !s.workspaceKey || qe.saving}
           onPress={() => void loadHelperModels(s.workspaceKey)}
         />
       </Row>
-      {qe.loadingModels ? <Text muted size="xs">正在获取 DSH 模型…</Text> : null}
+      {qe.loadingModels ? <Text muted size="xs">正在获取模型…</Text> : null}
       {qe.modelNotice ? <Text size="xs" tone="warning">{qe.modelNotice}</Text> : null}
       {qe.customModel !== null ? (
         <Row gap="xs" align="end">
@@ -673,7 +676,7 @@ function HelperModelPicker(s: PanelSnapshot): OrcaNode {
             <Input
               label="自定义模型 ID"
               value={qe.customModel}
-              placeholder="omlx/qw38（留空用 DSH 默认）"
+              placeholder="@default、@codex/模型、omlx/qw38（留空用 DSH 默认）"
               maxLength={HELPER_MODEL_MAX_LENGTH}
               disabled={qe.saving}
               onChange={(v) => patchQuickEditor({ customModel: v })}
@@ -1114,7 +1117,7 @@ function getHelperDispatchMeta(
     ? helperTarget.unavailableReason
     : helperTarget?.resolvedSessionId
       ? `发往 ${helperTarget.resolvedLabel}`
-      : `后台新建 DSH（${shortModel}）并发送`
+      : `后台新建轻量会话（${shortModel}）并发送`
   const disabledReason = helperTarget?.unavailableReason
     ? helperTarget.unavailableReason
     : helperPinnedMissing
@@ -1169,12 +1172,12 @@ function QuickPromptsCard(props: {
             : helperTarget.resolvedLabel
           : ''
 
-  const dshOptions: Array<{ value: string; label: string; disabled?: boolean }> = [
+  const sessionOptions: Array<{ value: string; label: string; disabled?: boolean }> = [
     {
       value: 'auto',
-      label: `自动匹配（${(s.helperModel ?? helperTarget?.model ?? DEFAULT_HELPER_MODEL).trim() || 'DSH 默认'}）`
+      label: `自动匹配（${shortModel}）`
     },
-    ...(helperTarget?.dshSessions ?? []).map((item) => ({
+    ...(helperTarget?.sessions ?? []).map((item) => ({
       value: item.orcaSessionId,
       label: item.modelLabel ? `${item.label} · ${item.modelLabel}` : item.label
     }))
@@ -1185,9 +1188,9 @@ function QuickPromptsCard(props: {
       : 'auto'
   if (
     selectValue !== 'auto' &&
-    !dshOptions.some((opt) => opt.value === selectValue)
+    !sessionOptions.some((opt) => opt.value === selectValue)
   ) {
-    dshOptions.push({
+    sessionOptions.push({
       value: selectValue,
       label: '原指定会话（已关闭）',
       disabled: true
@@ -1354,7 +1357,7 @@ function QuickPromptsCard(props: {
             <Select
               label="当前工作区轻量会话"
               value={selectValue}
-              options={dshOptions}
+              options={sessionOptions}
               disabled={qe.saving || !s.workspaceKey}
               onChange={(val) => void handleSelectHelperSession(s, val)}
             />

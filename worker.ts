@@ -50,6 +50,9 @@ import {
   createEmptySnapshot,
   formatNetworkError,
   formatShortHelperModel,
+  helperRoute,
+  isHelperAgentName,
+  isSupportedHelperModel,
   normalizeHttpBaseUrl,
   parseSuggestionsFromContent,
   sanitizeLine,
@@ -65,6 +68,8 @@ const READ_ENTRY_LIMIT = 40
 const MAX_CONTEXT_MESSAGES = 4
 const MAX_PINNED_ITEMS = 8
 const GIT_STATUS_TTL_MS = 3000
+const AUTO_HELPER_SESSION_GRACE_MS = 10000
+const INVALID_HELPER_MODEL_REASON = '轻量模型格式无效，请在常用指令设置中重新选择'
 const CHAT_SESSION_RE = /^structured-agent-session-([^:]+)/
 const ANSI_RE = /\x1B\[[0-?]*[ -/]*[@-~]/g
 const COMPACT_AGENTS = new Set(['antigravity', 'claude', 'codex', 'gemini'])
@@ -179,6 +184,7 @@ type WorkspaceState = {
   handoffDraft: { id: number; text: string } | null
   pinnedHelperSessionId: string | null
   autoHelperSessionId: string | null
+  autoHelperSessionAt: number | null
   helperTarget: HelperTargetInfo | null
   helperDispatching: boolean
   pinned: string[]
@@ -246,6 +252,7 @@ function getWs(key: string): WorkspaceState {
       handoffDraft: null,
       pinnedHelperSessionId: null,
       autoHelperSessionId: null,
+      autoHelperSessionAt: null,
       helperTarget: null,
       helperDispatching: false,
       pinned: [],
@@ -355,7 +362,37 @@ function parseHelperQuickPrompts(raw: unknown): string[] {
 
 function parseHelperModel(raw: unknown): string {
   if (raw === undefined || raw === null || typeof raw !== 'string') return DEFAULT_HELPER_MODEL
-  return sanitizeLine(raw, HELPER_MODEL_MAX_LENGTH)
+  const trimmed = raw.trim()
+  if (!trimmed) return ''
+  // Keep over-long values intact so validation reports them instead of saving a truncated ID.
+  return Array.from(trimmed).length > HELPER_MODEL_MAX_LENGTH
+    ? trimmed
+    : sanitizeLine(trimmed, HELPER_MODEL_MAX_LENGTH)
+}
+
+function normalizeHelperAgent(raw: unknown): string {
+  if (typeof raw !== 'string') return ''
+  const agent = raw.trim().toLowerCase()
+  return isHelperAgentName(agent) ? agent : ''
+}
+
+type InstalledAgent = { id: string; default: boolean }
+
+function parseInstalledAgents(response: unknown): InstalledAgent[] | null {
+  if (!response || typeof response !== 'object') return null
+  const rec = response as { ok?: unknown; result?: { agents?: unknown } }
+  if (rec.ok === false || !Array.isArray(rec.result?.agents)) return null
+  const out: InstalledAgent[] = []
+  const seen = new Set<string>()
+  for (const item of rec.result.agents) {
+    if (!item || typeof item !== 'object') continue
+    const recItem = item as { id?: unknown; default?: unknown }
+    const id = normalizeHelperAgent(recItem.id)
+    if (!id || seen.has(id)) continue
+    seen.add(id)
+    out.push({ id, default: recItem.default === true })
+  }
+  return out
 }
 
 function applySettings(raw: Record<string, JsonValue> | null | undefined): void {
@@ -380,6 +417,8 @@ function applySettings(raw: Record<string, JsonValue> | null | undefined): void 
   if (config.helperModel !== helperModel) {
     for (const ws of workspaces.values()) {
       ws.helperTarget = null
+      ws.autoHelperSessionId = null
+      ws.autoHelperSessionAt = null
     }
   }
   config.baseUrl = baseUrl
@@ -404,7 +443,8 @@ async function execOrcaJson<T>(args: string[], timeoutMs = 8000): Promise<T> {
 const AGENT_LIST_CACHE_TTL_MS = 1500
 const MAX_AGENT_LIST_CACHE_ENTRIES = 32
 const agentListCache = new Map<string, { fetchedAt: number; agents: AgentListItem[] }>()
-const agentListInFlight = new Map<string, Promise<AgentListItem[]>>()
+type AgentListResult = { agents: AgentListItem[]; ok: boolean }
+const agentListInFlight = new Map<string, Promise<AgentListResult>>()
 
 function invalidateAgentListCache(workspaceKey?: string | null): void {
   if (!workspaceKey) {
@@ -418,37 +458,40 @@ function invalidateAgentListCache(workspaceKey?: string | null): void {
   agentListInFlight.delete(selector)
 }
 
-async function listWorkspaceAgents(
+async function listWorkspaceAgentsResult(
   workspaceKey?: string | null,
   timeoutMs = 5000,
   options?: { force?: boolean }
-): Promise<AgentListItem[]> {
+): Promise<AgentListResult> {
   const selector = workspaceKey?.trim()
-  if (!selector) return []
+  if (!selector) return { agents: [], ok: false }
 
   if (options?.force) {
     invalidateAgentListCache(selector)
   } else {
     const hit = agentListCache.get(selector)
     if (hit && Date.now() - hit.fetchedAt <= AGENT_LIST_CACHE_TTL_MS) {
-      return hit.agents
+      return { agents: hit.agents, ok: true }
     }
     const pending = agentListInFlight.get(selector)
     if (pending) return pending
   }
 
-  const req = execOrcaJson<{ result?: { agents?: AgentListItem[] } }>(
+  const req = execOrcaJson<{ ok?: boolean; result?: { agents?: unknown } }>(
     ['agent', 'list', '--worktree', selector],
     timeoutMs
   )
-    .then((resp) => {
-      const agents = resp.result?.agents ?? []
+    .then((resp): AgentListResult => {
+      if (resp?.ok === false || !Array.isArray(resp?.result?.agents)) {
+        return { agents: [], ok: false }
+      }
+      const agents = resp.result!.agents as AgentListItem[]
       if (agentListInFlight.get(selector) === req) {
         remember(agentListCache, selector, { fetchedAt: Date.now(), agents }, MAX_AGENT_LIST_CACHE_ENTRIES)
       }
-      return agents
+      return { agents, ok: true }
     })
-    .catch(() => [])
+    .catch((): AgentListResult => ({ agents: [], ok: false }))
     .finally(() => {
       if (agentListInFlight.get(selector) === req) {
         agentListInFlight.delete(selector)
@@ -457,6 +500,14 @@ async function listWorkspaceAgents(
 
   agentListInFlight.set(selector, req)
   return req
+}
+
+async function listWorkspaceAgents(
+  workspaceKey?: string | null,
+  timeoutMs = 5000,
+  options?: { force?: boolean }
+): Promise<AgentListItem[]> {
+  return (await listWorkspaceAgentsResult(workspaceKey, timeoutMs, options)).agents
 }
 
 function spawnPipeText(
@@ -687,33 +738,36 @@ async function getDshSessionModelsCached(
 async function resolveHelperTargetInfo(
   ws: WorkspaceState,
   agents: AgentListItem[],
-  options: { remote: boolean; localDir: string | null }
+  options: { remote: boolean; localDir: string | null; agentsOk?: boolean }
 ): Promise<HelperTargetInfo> {
   const model = config.helperModel
   const mode: 'auto' | 'pinned' = ws.pinnedHelperSessionId ? 'pinned' : 'auto'
+  const route = helperRoute(model)
+  const invalidModelReason = route.kind === 'invalid' ? INVALID_HELPER_MODEL_REASON : ''
   const unavailableReason = options.remote
     ? '远程工作区暂不支持轻量会话快捷发送'
     : isOrcaBotDir(options.localDir)
       ? 'Bot 工作区不支持后台轻量会话'
-      : ''
+      : invalidModelReason
 
-  const dshChats = agents
+  const chats = agents
     .filter(
       (a) =>
         a.kind === 'chat' &&
-        a.agent?.trim().toLowerCase() === 'dsh' &&
         (!a.hostId || a.hostId === 'local') &&
         Boolean(a.orcaSessionId)
     )
     .sort((a, b) => (b.updatedAt ?? 0) - (a.updatedAt ?? 0))
 
-  const modelsMap = await getDshSessionModelsCached(dshChats)
-  const dshSessions: HelperTargetSessionItem[] = dshChats.map((a) => {
+  const modelsMap = await getDshSessionModelsCached(
+    chats.filter((a) => (a.agent ?? '').trim().toLowerCase() === 'dsh')
+  )
+  const sessions: HelperTargetSessionItem[] = chats.map((a) => {
     const id = a.orcaSessionId!
     const modelRef = modelsMap.get(id) ?? null
     return {
       orcaSessionId: id,
-      label: formatSessionChipLabel('dsh', a.title),
+      label: formatSessionChipLabel(a.agent, a.title),
       modelLabel: modelRef ? formatDshModelLabel(modelRef.provider, modelRef.model) : '',
       state: a.state ?? 'done'
     }
@@ -727,13 +781,13 @@ async function resolveHelperTargetInfo(
       resolvedSessionId: null,
       resolvedLabel: '',
       resolvedState: null,
-      dshSessions,
+      sessions,
       unavailableReason
     }
   }
 
   if (ws.pinnedHelperSessionId) {
-    const found = dshChats.find((a) => a.orcaSessionId === ws.pinnedHelperSessionId)
+    const found = chats.find((a) => a.orcaSessionId === ws.pinnedHelperSessionId)
     if (!found) {
       return {
         model,
@@ -742,7 +796,7 @@ async function resolveHelperTargetInfo(
         resolvedSessionId: null,
         resolvedLabel: '指定会话已关闭',
         resolvedState: null,
-        dshSessions,
+        sessions,
         unavailableReason: ''
       }
     }
@@ -751,24 +805,59 @@ async function resolveHelperTargetInfo(
       mode: 'pinned',
       pinnedSessionId: ws.pinnedHelperSessionId,
       resolvedSessionId: found.orcaSessionId!,
-      resolvedLabel: formatSessionChipLabel('dsh', found.title),
+      resolvedLabel: formatSessionChipLabel(found.agent, found.title),
       resolvedState: found.state ?? null,
-      dshSessions,
+      sessions,
       unavailableReason: ''
     }
   }
 
-  const matching = dshChats.filter((a) => matchesDshHelperModel(modelsMap.get(a.orcaSessionId!), model))
+  // Only DSH exposes a verifiable session model. Reuse our own launch for other agents.
+  const matching = chats.filter((a) => {
+    const agent = (a.agent ?? '').trim().toLowerCase()
+    if (route.kind === 'default') return a.orcaSessionId === ws.autoHelperSessionId
+    if (route.kind === 'invalid' || agent !== route.agent) return false
+    if (route.kind === 'dsh') {
+      return matchesDshHelperModel(modelsMap.get(a.orcaSessionId!), route.model)
+    }
+    return a.orcaSessionId === ws.autoHelperSessionId
+  })
   if (matching.length === 0) {
-    ws.autoHelperSessionId = null
+    const recentlyLaunched =
+      ws.autoHelperSessionId && ws.autoHelperSessionAt &&
+      Date.now() - ws.autoHelperSessionAt <= AUTO_HELPER_SESSION_GRACE_MS
+    if (recentlyLaunched && options.agentsOk !== false) {
+      const fallbackLabel =
+        ws.helperTarget?.resolvedSessionId === ws.autoHelperSessionId && ws.helperTarget.resolvedLabel
+          ? ws.helperTarget.resolvedLabel
+          : formatSessionChipLabel(
+              route.kind === 'invalid' || route.kind === 'default' ? '' : route.agent,
+              ''
+            )
+      return {
+        model,
+        mode: 'auto',
+        pinnedSessionId: null,
+        resolvedSessionId: ws.autoHelperSessionId,
+        resolvedLabel: fallbackLabel,
+        resolvedState: ws.helperTarget?.resolvedState ?? null,
+        sessions,
+        unavailableReason: ''
+      }
+    }
+    // A failed agent listing must not drop our only handle for non-DSH chats.
+    if (options.agentsOk !== false) {
+      ws.autoHelperSessionId = null
+      ws.autoHelperSessionAt = null
+    }
     return {
       model,
       mode: 'auto',
       pinnedSessionId: null,
       resolvedSessionId: null,
-      resolvedLabel: model ? `后台新建 · ${formatShortHelperModel(model)}` : '后台新建 · DSH',
+      resolvedLabel: `后台新建 · ${formatShortHelperModel(model)}`,
       resolvedState: null,
-      dshSessions,
+      sessions,
       unavailableReason: ''
     }
   }
@@ -789,9 +878,9 @@ async function resolveHelperTargetInfo(
     mode: 'auto',
     pinnedSessionId: null,
     resolvedSessionId: picked.orcaSessionId!,
-    resolvedLabel: formatSessionChipLabel('dsh', picked.title),
+    resolvedLabel: formatSessionChipLabel(picked.agent, picked.title),
     resolvedState: picked.state ?? null,
-    dshSessions,
+    sessions,
     unavailableReason: ''
   }
 }
@@ -1037,10 +1126,14 @@ async function readWorkspaceStatus(
   const forceList = forceContext || Boolean(tab && !agentListCache.get(targetKey)?.agents.some(
     a => a.orcaSessionId === tab || (a.kind === 'terminal' && a.paneKey?.startsWith(tab + ':'))
   ))
-  const [ctx, agents] = await Promise.all([
+  const agentListPromise: Promise<AgentListResult> = options.preloadedAgents
+    ? Promise.resolve({ agents: options.preloadedAgents, ok: true })
+    : listWorkspaceAgentsResult(targetKey, 4000, { force: forceList })
+  const [ctx, agentList] = await Promise.all([
     orca.host.call('workspace.readContext').catch(() => null),
-    options.preloadedAgents ?? listWorkspaceAgents(targetKey, 4000, { force: forceList })
+    agentListPromise
   ])
+  const agents = agentList.agents
   if (seq !== ws.refreshSeq) return
   const selection = await pickActiveAgent(targetKey, agents, forceContext)
   if (seq !== ws.refreshSeq) return
@@ -1113,7 +1206,8 @@ async function readWorkspaceStatus(
 
   const helperTarget = await resolveHelperTargetInfo(ws, agents, {
     remote,
-    localDir: remote ? null : dirPath
+    localDir: remote ? null : dirPath,
+    agentsOk: agentList.ok
   })
   if (seq !== ws.refreshSeq) return
   ws.helperTarget = helperTarget
@@ -1897,7 +1991,9 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
     if (ws.quasiCompacting) return { ok: false, message: '正在执行准压缩，请稍候' }
 
     const seq = ++ws.refreshSeq
-    const agents = await listWorkspaceAgents(wsKey, 3000)
+    const agentList = await listWorkspaceAgentsResult(wsKey, 3000)
+    if (!agentList.ok) return { ok: false, message: '无法获取当前工作区会话，请稍后重试' }
+    const agents = agentList.agents
     const targetAgent = agents.find((a) => a.orcaSessionId === orcaSessionId)
     if (!targetAgent) return { ok: false, message: '未找到该会话' }
 
@@ -1985,29 +2081,74 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
       if (!ws.helperTarget) {
         return { ok: false, models: [], message: '工作区尚未就绪，请刷新模型列表' }
       }
-      if (ws.helperTarget.unavailableReason) {
+      if (
+        ws.helperTarget.unavailableReason &&
+        ws.helperTarget.unavailableReason !== INVALID_HELPER_MODEL_REASON
+      ) {
         return { ok: false, models: [], message: ws.helperTarget.unavailableReason }
       }
-      const response = await execOrcaJson<{
-        ok?: boolean
-        error?: string | { code?: string; message?: string }
-        result?: { models?: unknown }
-      }>(['agent', 'models', '--agent', 'dsh', '--worktree', key], 15000)
+      const [response, installedResponse] = await Promise.all([
+        execOrcaJson<{
+          ok?: boolean
+          error?: string | { code?: string; message?: string }
+          result?: unknown
+        }>(['agent', 'models', '--worktree', key], 15000),
+        execOrcaJson<unknown>(['agent', 'installed', '--worktree', key], 10000).catch(() => null)
+      ])
       if (key !== focusedWorkspaceId) return switched
-      if (response?.ok === false || !Array.isArray(response?.result?.models)) {
+      if (response?.ok === false || !Array.isArray(response?.result)) {
         const error = response?.error
         const detail = typeof error === 'string' ? error : error?.message || error?.code
         throw new Error(detail || 'invalid agent models response')
       }
-      const models = dshModelOptions(response.result?.models)
-      return { ok: true, models, message: models.length ? '' : 'DSH 没有返回模型，可自定义输入' }
+      const models: { value: string; label: string }[] = []
+      const seen = new Set<string>()
+      const addModel = (value: string, label: string) => {
+        if (seen.has(value) || Array.from(value).length > HELPER_MODEL_MAX_LENGTH) return
+        seen.add(value)
+        models.push({ value, label: sanitizeLine(label, 100) })
+      }
+      for (const installed of parseInstalledAgents(installedResponse) ?? []) {
+        if (installed.id === 'dsh') continue
+        addModel(`@${installed.id}`, `${installed.id} · 默认模型`)
+      }
+      for (const entry of response.result) {
+        if (!entry || typeof entry !== 'object') continue
+        const rec = entry as { agent?: unknown; models?: unknown }
+        const agent = normalizeHelperAgent(rec.agent)
+        if (!agent || !Array.isArray(rec.models)) continue
+        if (agent === 'dsh') {
+          for (const option of dshModelOptions(rec.models)) {
+            const route = helperRoute(option.value)
+            if (route.kind !== 'dsh' || route.model !== option.value) continue
+            addModel(option.value, option.label || option.value)
+          }
+          continue
+        }
+        for (const item of rec.models) {
+          if (!item || typeof item !== 'object') continue
+          const modelRec = item as { id?: unknown; label?: unknown }
+          if (typeof modelRec.id !== 'string') continue
+          const id = modelRec.id.trim()
+          if (!id) continue
+          const value = `@${agent}/${id}`
+          const route = helperRoute(value)
+          if (route.kind !== 'agent' || route.agent !== agent || route.model !== id) continue
+          const name =
+            typeof modelRec.label === 'string' && sanitizeLine(modelRec.label, 100)
+              ? modelRec.label
+              : id
+          addModel(value, `${agent} · ${name}`)
+        }
+      }
+      return { ok: true, models, message: models.length ? '' : 'Orca 没有返回模型，可自定义输入' }
     } catch (err) {
       if (key !== focusedWorkspaceId) return switched
       const failure = err as { killed?: boolean; code?: string | number; stderr?: string }
       const code = failure?.killed ? 'timeout' : failure?.code ?? 'error'
       const detail = failure?.stderr || (err instanceof Error ? err.message : String(err))
-      orca.log(`helper dsh models failed (${code}): ${sanitizeLine(detail, 120)}`)
-      return { ok: false, models: [], message: '无法获取 DSH 模型，请刷新或自定义输入' }
+      orca.log(`helper models failed (${code}): ${sanitizeLine(detail, 120)}`)
+      return { ok: false, models: [], message: '无法获取模型，请刷新或自定义输入' }
     }
   })
 
@@ -2028,7 +2169,11 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
 
     ws.helperDispatching = true
     try {
-      const agents = await listWorkspaceAgents(key, 4000, { force: true })
+      const agentList = await listWorkspaceAgentsResult(key, 4000, { force: true })
+      if (!agentList.ok) {
+        return { ok: false, message: '无法获取当前工作区会话，请稍后重试' }
+      }
+      const agents = agentList.agents
       const loc = await resolveWorkspaceLocation(orca, key, {
         agents,
         cachedDir: ws.localDir,
@@ -2039,7 +2184,8 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
       }
       const targetInfo = await resolveHelperTargetInfo(ws, agents, {
         remote: loc.remote,
-        localDir: loc.remote ? null : loc.dirPath
+        localDir: loc.remote ? null : loc.dirPath,
+        agentsOk: true
       })
       ws.helperTarget = targetInfo
 
@@ -2084,12 +2230,40 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
         }
       }
 
-      const modelArg = targetInfo.model.trim()
+      const route = helperRoute(targetInfo.model)
+      const modelArg = route.model
+      let agent = route.agent
+      if (!agent) {
+        let installedResponse: unknown
+        try {
+          installedResponse = await execOrcaJson<unknown>(
+            ['agent', 'installed', '--worktree', key], 10000
+          )
+        } catch (err) {
+          const detail = sanitizeLine(err instanceof Error ? err.message : String(err), 80)
+          return { ok: false, message: `无法获取 Orca 默认 Agent: ${detail}` }
+        }
+        const installed = parseInstalledAgents(installedResponse)
+        if (!installed) {
+          return { ok: false, message: '无法获取 Orca 默认 Agent，请在常用指令设置中选择轻量模型' }
+        }
+        agent = installed.find((item) => item.default)?.id ?? ''
+        if (!agent) {
+          return { ok: false, message: '未找到 Orca 默认 Agent，请在常用指令设置中选择轻量模型' }
+        }
+        if (focusedWorkspaceId !== key) {
+          return { ok: false, message: '当前工作区已切换，请重试' }
+        }
+        if (ws.quasiCompacting) return { ok: false, message: HANDOFF_BUSY }
+        if (config.helperModel !== targetInfo.model) {
+          return { ok: false, message: '轻量模型已变更，请重试' }
+        }
+      }
       const launchArgs = [
         'agent',
         'launch',
         '--agent',
-        'dsh',
+        agent,
         '--worktree',
         key,
         '--surface',
@@ -2113,7 +2287,7 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
         }
       } catch (err) {
         const detail = sanitizeLine(err instanceof Error ? err.message : String(err), 80)
-        orca.log(`helper dsh launch failed (${modelArg || 'default'}): ${detail}`)
+        orca.log(`helper ${agent} launch failed (${modelArg || 'default'}): ${detail}`)
         return {
           ok: false,
           message: modelArg
@@ -2123,11 +2297,13 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
       }
 
       const launchedId = extractLaunchedSessionId(launchResp)
-      if (launchedId) {
+      if (launchedId && config.helperModel === targetInfo.model) {
         ws.autoHelperSessionId = launchedId
+        ws.autoHelperSessionAt = Date.now()
         ws.helperTarget = {
           ...targetInfo,
           resolvedSessionId: launchedId,
+          resolvedLabel: formatSessionChipLabel(agent, ''),
           resolvedState: 'working'
         }
       }
@@ -2141,8 +2317,8 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
       return {
         ok: true,
         message: modelArg
-          ? `已后台拉起轻量会话（${formatShortHelperModel(modelArg)}）并发送`
-          : '已后台拉起 DSH 轻量会话并发送'
+          ? `已后台拉起轻量会话（${formatShortHelperModel(targetInfo.model)}）并发送`
+          : `已后台拉起 ${agent} 轻量会话并发送`
       }
     } catch (err) {
       const detail = sanitizeLine(err instanceof Error ? err.message : String(err), 80)
@@ -2159,8 +2335,14 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
     }
     const rawSessionId = readStringField(input, 'orcaSessionId')
     const ws = getWs(key)
+    const previousPinned = ws.pinnedHelperSessionId
     ws.pinnedHelperSessionId = rawSessionId && rawSessionId !== 'auto' ? rawSessionId : null
-    const agents = await listWorkspaceAgents(key, 3000)
+    const agentList = await listWorkspaceAgentsResult(key, 3000)
+    if (!agentList.ok) {
+      ws.pinnedHelperSessionId = previousPinned
+      return { ok: false, message: '无法获取当前工作区会话，请稍后重试' }
+    }
+    const agents = agentList.agents
     const loc = await resolveWorkspaceLocation(orca, key, {
       agents,
       cachedDir: ws.localDir,
@@ -2168,7 +2350,8 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
     })
     ws.helperTarget = await resolveHelperTargetInfo(ws, agents, {
       remote: loc.remote,
-      localDir: loc.remote ? null : loc.dirPath
+      localDir: loc.remote ? null : loc.dirPath,
+      agentsOk: true
     })
     broadcastState(orca)
     return {
@@ -2423,7 +2606,19 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
       if (!nextHelperPrompts) return { ok: false, message: '轻量会话指令格式不正确' }
     }
 
-    const nextHelperModel = hasHelperModel ? parseHelperModel(rec!.helperModel) : null
+    let nextHelperModel: string | null = null
+    if (hasHelperModel) {
+      if (Array.from((rec!.helperModel as string).trim()).length > HELPER_MODEL_MAX_LENGTH) {
+        return { ok: false, message: `模型 ID 不能超过 ${HELPER_MODEL_MAX_LENGTH} 个字符` }
+      }
+      nextHelperModel = parseHelperModel(rec!.helperModel)
+      if (!isSupportedHelperModel(nextHelperModel)) {
+        return {
+          ok: false,
+          message: '模型格式无效，请使用 @default、@agent（默认模型）、@agent/model 或 DSH 的 provider/model'
+        }
+      }
+    }
 
     try {
       if (nextPrompts !== null) {
@@ -2445,8 +2640,13 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
     if (nextPrompts !== null) config.quickPrompts = nextPrompts
     if (nextHelperPrompts !== null) config.helperQuickPrompts = nextHelperPrompts
     if (nextHelperModel !== null) {
+      const changed = config.helperModel !== nextHelperModel
       config.helperModel = nextHelperModel
       for (const ws of workspaces.values()) {
+        if (changed) {
+          ws.autoHelperSessionId = null
+          ws.autoHelperSessionAt = null
+        }
         ws.helperTarget = null
       }
       if (focusedWorkspaceId) {
