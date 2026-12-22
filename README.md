@@ -18,6 +18,8 @@ An Orca plugin that reads your current session context and **predicts your next 
 
 Open ⚙ in Quick Prompts to choose a DSH model available in the current workspace. The selection saves immediately across workspaces. Pinned sessions stay pinned. The list loads when you open settings and can be refreshed manually. To use an unlisted model, choose custom input and save its `provider/model` ID.
 
+![轻量会话模型下拉选择](docs/screenshots/quick-prompts.png)
+
 ### 面板内嵌模型设置与连接自检 / Inline model settings & connection test
 
 不必离开面板去改设置:点「下一步预测」右上角 ⚙ 展开内嵌表单,直接修改接口地址 / 模型名 / API Key,一键**测试连接**并点选服务端可用模型;当预测失败时,面板会显示「设置模型」引导按钮,保存后立即自动重试。
@@ -32,7 +34,7 @@ Never leave the panel to reconfigure: press ⚙ beside "Next prediction" to open
 
 Press ⚙ on the Quick Prompts card to add or remove prompts inside the panel (up to 12 per group, synced to the plugin settings, one click to restore defaults). Toggle the card between "tap to send" and "tap to fill draft" modes.
 
-![常用指令内嵌管理](docs/screenshots/quick-prompts.png)
+![常用指令内嵌管理（含轻量会话模型选择）](docs/screenshots/quick-prompts.png)
 
 ### 轻量会话指令:后台 DSH 会话代跑 / Helper quick prompts run in a background DSH session
 
@@ -73,9 +75,9 @@ Every prediction supports **send / edit-as-draft / copy / pin**. Pinned items li
 
 ## 界面一览 Screenshots
 
-| 预测面板全景<br>Main panel | 内嵌模型设置<br>Inline model settings | 常用指令管理<br>Quick-prompt editor |
+| 预测面板全景<br>Main panel | 内嵌模型设置<br>Inline model settings | 常用指令与轻量模型<br>Quick prompts & helper model |
 | --- | --- | --- |
-| ![主面板](docs/screenshots/panel-dark.png) | ![模型设置](docs/screenshots/model-settings.png) | ![常用指令](docs/screenshots/quick-prompts.png) |
+| ![主面板](docs/screenshots/panel-dark.png) | ![模型设置](docs/screenshots/model-settings.png) | ![常用指令与轻量模型](docs/screenshots/quick-prompts.png) |
 
 ## 快速开始 Quick Start
 
