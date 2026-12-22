@@ -1677,7 +1677,7 @@ function PredictionSection(props: {
   const orderedSuggestions = s.suggestions.map((text, idx) => ({ text, idx })).reverse()
 
   return (
-    <Stack gap="md">
+    <Stack gap="sm">
       <Row justify="between" align="center" gap="xs">
         <Row gap="xs" align="center">
           <Heading level={3}>下一步预测</Heading>
@@ -1706,18 +1706,18 @@ function PredictionSection(props: {
 
       {isSettingsOpen ? ModelSettingsCard() : null}
 
-      {s.status === 'loading' || s.status === 'working' ? (
-        <Box border radius="md" padding="sm" background="card">
-          <Row gap="xs" align="center">
-            {s.status === 'loading' ? <Spinner label="生成预测中" labelHidden /> : null}
-            <Text muted size="xs">
-              {s.status === 'working' ? 'AI 正在回复，结束后自动预测…' : '正在用本地模型预测下一句…'}
-            </Text>
-          </Row>
-        </Box>
-      ) : orderedSuggestions.length > 0 ? (
-        <Stack gap="xs">
-          {orderedSuggestions.map(({ text, idx }) => {
+      <Stack gap="xs">
+        {s.status === 'loading' || s.status === 'working' ? (
+          <Box border radius="md" padding="sm" background="card">
+            <Row gap="xs" align="center">
+              {s.status === 'loading' ? <Spinner label="生成预测中" labelHidden /> : null}
+              <Text muted size="xs">
+                {s.status === 'working' ? 'AI 正在回复，结束后自动预测…' : '正在用本地模型预测下一句…'}
+              </Text>
+            </Row>
+          </Box>
+        ) : orderedSuggestions.length > 0 ? (
+          orderedSuggestions.map(({ text, idx }) => {
             const helperKey = makeHelperConfirmKey(s.workspaceKey, 'predict', `${idx}:${text}`)
             const isHelperConfirming = Boolean(helperKey) && activeHelperConfirmKey === helperKey
             const isRemote = isRemoteWritePrompt(text)
@@ -1801,46 +1801,55 @@ function PredictionSection(props: {
                 </Row>
               </Box>
             )
-          })}
-        </Stack>
-      ) : isConfigError ? null : (
-        <EmptyState
-          icon="lightbulb"
-          title="暂无预测"
-          description="本轮回复结束后自动生成，或点刷新按钮立即预测。"
-        />
-      )}
+          })
+        ) : isConfigError ? null : (
+          <EmptyState
+            icon="lightbulb"
+            title="暂无预测"
+            description="本轮回复结束后自动生成，或点刷新按钮立即预测。"
+          />
+        )}
 
-      {isConfigError ? (
-        <Box border="warning" radius="md" padding="sm" background="card" gap="xs">
-          <Row justify="between" align="center" gap="xs">
-            <Text size="xs" tone="warning">
-              {workerNotice || '预测模型连接失败'}
-            </Text>
-            <Button
-              size="xs"
-              variant={isSettingsOpen ? 'outline' : 'solid'}
-              tone="warning"
-              icon="settings"
-              disabled={isBusy}
-              onPress={() => void handleToggleSettings()}
-            >
-              {isSettingsOpen ? '收起设置' : '设置模型'}
-            </Button>
-          </Row>
-          {s.baseUrl ? (
+        {s.status === 'ready' && s.stats ? (
+          <Box paddingX="sm" gap="none">
+            <Box height={2} shrink={false} />
             <Text muted size="xs">
-              {`当前地址: ${s.baseUrl} · 模型: ${s.model}`}
+              {formatStats(s.stats)}
             </Text>
-          ) : null}
-        </Box>
-      ) : workerNotice ? (
-        <Text size="xs" tone={s.status === 'error' ? 'warning' : 'accent'}>
-          {workerNotice}
-        </Text>
-      ) : null}
+          </Box>
+        ) : null}
 
-      <Separator />
+        {isConfigError ? (
+          <Box border="warning" radius="md" padding="sm" background="card" gap="xs">
+            <Row justify="between" align="center" gap="xs">
+              <Text size="xs" tone="warning">
+                {workerNotice || '预测模型连接失败'}
+              </Text>
+              <Button
+                size="xs"
+                variant={isSettingsOpen ? 'outline' : 'solid'}
+                tone="warning"
+                icon="settings"
+                disabled={isBusy}
+                onPress={() => void handleToggleSettings()}
+              >
+                {isSettingsOpen ? '收起设置' : '设置模型'}
+              </Button>
+            </Row>
+            {s.baseUrl ? (
+              <Text muted size="xs">
+                {`当前地址: ${s.baseUrl} · 模型: ${s.model}`}
+              </Text>
+            ) : null}
+          </Box>
+        ) : workerNotice ? (
+          <Text size="xs" tone={s.status === 'error' ? 'warning' : 'accent'}>
+            {workerNotice}
+          </Text>
+        ) : null}
+
+        <Separator />
+      </Stack>
 
       <Stack gap="xs">
         <Textarea
@@ -1852,7 +1861,7 @@ function PredictionSection(props: {
           onChange={(v) => set(draft, v)}
           onSubmit={(v) => void handleSend(s, v, true)}
         />
-        <Row justify="between" align="center" gap="xs">
+        <Box direction="row" justify="between" align="center" gap="xs" paddingX="sm">
           <Text
             size="xs"
             tone={toastState.text ? toastState.tone : undefined}
@@ -1870,12 +1879,7 @@ function PredictionSection(props: {
           >
             发送草稿
           </Button>
-        </Row>
-        {s.status === 'ready' && s.stats ? (
-          <Text muted size="xs">
-            {formatStats(s.stats)}
-          </Text>
-        ) : null}
+        </Box>
       </Stack>
     </Stack>
   )
