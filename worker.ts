@@ -322,6 +322,19 @@ function readBoolField(input: unknown, field: string): boolean {
   )
 }
 
+function readStringListField(input: unknown, field: string): string[] {
+  if (!input || typeof input !== 'object') return []
+  const val = (input as Record<string, unknown>)[field]
+  if (!Array.isArray(val)) return []
+  const result: string[] = []
+  for (const item of val) {
+    if (typeof item !== 'string') continue
+    const trimmed = item.trim()
+    if (trimmed) result.push(trimmed)
+  }
+  return result
+}
+
 async function ensureFocusedWorkspace(orca: OrcaWorkerApi): Promise<string | null> {
   if (focusedWorkspaceId) return focusedWorkspaceId
   const ctx = await orca.host.call('workspace.readContext').catch(() => null)
@@ -2176,25 +2189,32 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
     const live = await resolveWriteTarget(orca, key, session, readStringField(input, 'expectedThreadId'))
     if (!live) return { ok: false, message: TARGET_CHANGED }
     const ws = getWs(key)
-    if (live.target.kind === 'chat' && isBtwPrompt(rawText) && formatBtwPrompt(rawText)) {
-      const res = await dispatchBtwText(orca, key, live, rawText)
-      if (res.ok && readBoolField(input, 'unpin')) {
+    const removeSentPins = () => {
+      const unpinItems = readStringListField(input, 'unpinItems')
+      if (unpinItems.length > 0) {
+        const removeSet = new Set(unpinItems)
+        const nextPins = ws.pinned.filter((item) => !removeSet.has(item))
+        if (nextPins.length !== ws.pinned.length) {
+          ws.pinned = nextPins
+          broadcastState(orca)
+        }
+        return
+      }
+      if (readBoolField(input, 'unpin')) {
         const nextPins = ws.pinned.filter((item) => item !== rawText)
         if (nextPins.length !== ws.pinned.length) {
           ws.pinned = nextPins
           broadcastState(orca)
         }
       }
+    }
+    if (live.target.kind === 'chat' && isBtwPrompt(rawText) && formatBtwPrompt(rawText)) {
+      const res = await dispatchBtwText(orca, key, live, rawText)
+      if (res.ok) removeSentPins()
       return res
     }
     const message = await dispatchText(orca, key, live.target, rawText)
-    if (readBoolField(input, 'unpin')) {
-      const nextPins = ws.pinned.filter((item) => item !== rawText)
-      if (nextPins.length !== ws.pinned.length) {
-        ws.pinned = nextPins
-        broadcastState(orca)
-      }
-    }
+    removeSentPins()
     return { ok: true, message }
   })
 

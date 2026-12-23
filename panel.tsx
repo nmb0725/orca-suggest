@@ -41,11 +41,13 @@ import {
   type TestConnectionResult,
   type WorkspaceGitStatus,
   type WorkspaceSessionItem,
+  appendDraftPrompt,
   createEmptySnapshot,
   formatBtwPrompt,
   formatShortHelperModel,
   getContextHealth,
-  isRemoteWritePrompt
+  isRemoteWritePrompt,
+  mergePinnedPrompts
 } from './shared'
 
 type ToastState = { text: string; tone: 'accent' | 'warning' }
@@ -504,6 +506,38 @@ function handleSendBtw(s: PanelSnapshot, text: string, clearDraft = false): Prom
     })) as { ok?: boolean; message?: string }
     if (res?.ok && clearDraft) set(draft, '')
     if (res?.message) flashFeedback(res.message, res.ok === false ? 'warning' : 'accent')
+  })
+}
+
+function handleAppendDraft(text: string): void {
+  const trimmed = text.trim()
+  if (!trimmed) return
+  const prev = read(draft)
+  const hadContent = prev.trim().length > 0
+  set(draft, appendDraftPrompt(prev, trimmed))
+  flashFeedback(hadContent ? '已追加到底部草稿' : '已填入底部草稿')
+}
+
+function handleSendMergedPinned(s: PanelSnapshot, items: readonly string[]): Promise<void> {
+  clearConfirm()
+  clearHelperConfirm()
+  const merged = mergePinnedPrompts(items)
+  if (!merged) return Promise.resolve()
+  return withBusy('合并发送失败', async () => {
+    const res = (await plugin.request('suggest.send', {
+      ...expectedTarget(s),
+      text: merged,
+      unpinItems: [...items]
+    })) as { ok?: boolean; message?: string }
+    if (res?.ok) {
+      flashFeedback(
+        s.targetKind === 'terminal' || res.message?.includes('终端')
+          ? `已合并填入 ${items.length} 条备选`
+          : `已合并发送 ${items.length} 条备选`
+      )
+    } else if (res?.message) {
+      flashFeedback(res.message, 'warning')
+    }
   })
 }
 
@@ -1506,14 +1540,34 @@ function PinnedCard(props: {
           {pinned.length > 0 ? <Badge tone="neutral">{pinned.length}</Badge> : null}
         </Row>
         {pinned.length > 0 ? (
-          <Button
-            size="xs"
-            variant="ghost"
-            disabled={isBusy}
-            onPress={() => void handleUnpin(undefined, true)}
-          >
-            清空
-          </Button>
+          <Row gap="xs" align="center">
+            {pinned.length >= 2 ? (
+              <Button
+                size="xs"
+                variant="solid"
+                tone="accent"
+                icon={targetKind === 'terminal' ? 'terminal' : 'play'}
+                disabled={isBusy || props.s.quasiCompacting}
+                tooltip={
+                  targetKind === 'terminal'
+                    ? `将全部 ${pinned.length} 条备选按钉住顺序合并填入终端草稿`
+                    : `将全部 ${pinned.length} 条备选按钉住顺序合并为一条发送`
+                }
+                onPress={() => void handleSendMergedPinned(props.s, pinned)}
+              >
+                {targetKind === 'terminal' ? '合并填入' : '合并发送'}
+              </Button>
+            ) : null}
+            <IconButton
+              icon="delete"
+              label="清空备选夹"
+              size="xs"
+              variant="ghost"
+              tone="neutral"
+              disabled={isBusy}
+              onPress={() => void handleUnpin(undefined, true)}
+            />
+          </Row>
         ) : null}
       </Row>
       {pinned.length === 0 ? (
@@ -1539,11 +1593,12 @@ function PinnedCard(props: {
                   <Button
                     size="xs"
                     variant="ghost"
-                    icon="edit"
+                    icon="add"
                     disabled={isBusy}
-                    onPress={() => set(draft, item)}
+                    tooltip="追加到底部草稿框（不覆盖现有内容）"
+                    onPress={() => handleAppendDraft(item)}
                   >
-                    编辑
+                    追加草稿
                   </Button>
                 </Row>
                 <IconButton

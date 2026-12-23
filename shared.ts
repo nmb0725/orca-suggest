@@ -159,6 +159,28 @@ export function formatBtwPrompt(raw: string): string {
   return `/btw ${trimmed}`
 }
 
+export function mergePinnedPrompts(items: readonly string[]): string {
+  const ordered: string[] = []
+  const seen = new Set<string>()
+  for (let i = items.length - 1; i >= 0; i--) {
+    const clean = items[i].trim()
+    if (!clean || seen.has(clean)) continue
+    seen.add(clean)
+    ordered.push(clean)
+  }
+  if (ordered.length === 0) return ''
+  if (ordered.length === 1) return ordered[0]
+  return ordered.map((item, idx) => `${idx + 1}. ${item}`).join('\n')
+}
+
+export function appendDraftPrompt(currentDraft: string, addition: string): string {
+  const next = addition.trim()
+  if (!next) return currentDraft
+  const base = currentDraft.trimEnd()
+  if (!base.trim()) return next
+  return `${base}\n${next}`
+}
+
 export function filterMainConversationMessages<T extends { role: string; text: string }>(
   messages: readonly T[]
 ): T[] {

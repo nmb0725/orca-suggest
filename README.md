@@ -50,9 +50,9 @@ A new "Helper" group on the Quick Prompts card: one tap dispatches the prompt to
 
 ### 预测卡片增强:草稿编辑、备选夹、快捷采纳 / Richer prediction cards
 
-每条预测支持**发送 / 支线（`/btw`） / 轻量 / 编辑草稿 / 钉住 / 复制**（操作栏瘦身为左侧主动作、右侧 `✎ / ☆ / 复制` 图标）；钉住后进入「备选夹」长期留存,不会被下一轮预测刷掉。底部草稿框可把预测改两字再发或点「支线」发 `/btw`（不污染主会话上下文，`Cmd/Ctrl+Enter` 发送）。快捷键:`⌘⇧.` / `⌘⇧]`(macOS)、`Ctrl+Shift+.` / `Ctrl+Shift+]`(Windows & Linux)。
+每条预测支持**发送 / 支线（`/btw`） / 轻量 / 编辑草稿 / 钉住 / 复制**（操作栏瘦身为左侧主动作、右侧 `✎ / ☆ / 复制` 图标）；钉住后进入「备选夹」长期留存,不会被下一轮预测刷掉（备选夹支持单条「追加草稿」及 2 条以上按钉住顺序「合并发送」）。底部草稿框可把预测改两字再发或点「支线」发 `/btw`（不污染主会话上下文，`Cmd/Ctrl+Enter` 发送）。快捷键:`⌘⇧.` / `⌘⇧]`(macOS)、`Ctrl+Shift+.` / `Ctrl+Shift+]`(Windows & Linux)。
 
-Every prediction supports **send / `/btw` side question / helper / edit-as-draft / pin / copy** (compact action bar with `✎ / ☆ / copy` icons on the right). Pinned items live in a "Shortlist" bin that survives the next prediction round. The draft box lets you tweak a prediction or send a `/btw` side question without polluting the main session context (`Cmd/Ctrl+Enter` to send). Keybindings: `⌘⇧.` / `⌘⇧]` (macOS), `Ctrl+Shift+.` / `Ctrl+Shift+]` (Windows & Linux).
+Every prediction supports **send / `/btw` side question / helper / edit-as-draft / pin / copy** (compact action bar with `✎ / ☆ / copy` icons on the right). Pinned items live in a "Shortlist" bin that survives the next prediction round, supporting per-item "append to draft" and merging 2+ pinned items to send together in pin order. The draft box lets you tweak a prediction or send a `/btw` side question without polluting the main session context (`Cmd/Ctrl+Enter` to send). Keybindings: `⌘⇧.` / `⌘⇧]` (macOS), `Ctrl+Shift+.` / `Ctrl+Shift+]` (Windows & Linux).
 
 ![预测面板全景](docs/screenshots/panel-dark.png)
 
