@@ -48,9 +48,12 @@ import {
   classifyPredictionError,
   computeStatusBarView,
   createEmptySnapshot,
+  filterMainConversationMessages,
+  formatBtwPrompt,
   formatNetworkError,
   formatShortHelperModel,
   helperRoute,
+  isBtwPrompt,
   isHelperAgentName,
   isSupportedHelperModel,
   normalizeHttpBaseUrl,
@@ -69,6 +72,8 @@ const MAX_CONTEXT_MESSAGES = 4
 const MAX_PINNED_ITEMS = 8
 const GIT_STATUS_TTL_MS = 3000
 const AUTO_HELPER_SESSION_GRACE_MS = 10000
+const BTW_START_WINDOW_MS = 5_000
+const BTW_RUN_TTL_MS = 60_000
 const INVALID_HELPER_MODEL_REASON = '轻量模型格式无效，请在常用指令设置中重新选择'
 const CHAT_SESSION_RE = /^structured-agent-session-([^:]+)/
 const ANSI_RE = /\x1B\[[0-?]*[ -/]*[@-~]/g
@@ -173,6 +178,7 @@ type WorkspaceState = {
   activeAgent: string | null
   sessions: WorkspaceSessionItem[]
   activeSessionId: string | null
+  activeTargetKind: 'chat' | 'terminal' | null
   dbActiveTab: string | null
   activePaneKey: string | null
   refreshSeq: number
@@ -217,6 +223,38 @@ const terminalIdByPane = new Map<string, string>()
 const dshModelBySession = new Map<string, DshModelRef>()
 const dshOptionsCache = new Map<string, DshModelRef | null>()
 
+type PendingBtwEntry = { startedAt: number; seenWorking: boolean; count: number }
+const pendingBtwBySession = new Map<string, PendingBtwEntry>()
+
+function getActivePendingBtw(sessionId: string, now = Date.now()): PendingBtwEntry | null {
+  const entry = pendingBtwBySession.get(sessionId)
+  if (!entry) return null
+  const ttl = entry.seenWorking ? BTW_RUN_TTL_MS : BTW_START_WINDOW_MS
+  if (now - entry.startedAt > ttl) {
+    pendingBtwBySession.delete(sessionId)
+    return null
+  }
+  return entry
+}
+
+function beginPendingBtw(sessionId: string): { entry: PendingBtwEntry; hadExisting: boolean } {
+  const existing = getActivePendingBtw(sessionId)
+  if (existing) {
+    existing.count++
+    existing.startedAt = Date.now()
+    return { entry: existing, hadExisting: true }
+  }
+  const entry: PendingBtwEntry = { startedAt: Date.now(), seenWorking: false, count: 1 }
+  pendingBtwBySession.set(sessionId, entry)
+  return { entry, hadExisting: false }
+}
+
+function rollbackPendingBtw(sessionId: string, entry: PendingBtwEntry): void {
+  if (pendingBtwBySession.get(sessionId) !== entry) return
+  entry.count--
+  if (entry.count <= 0) pendingBtwBySession.delete(sessionId)
+}
+
 function remember<T>(map: Map<string, T>, key: string, value: T, limit = 128): void {
   map.delete(key)
   map.set(key, value)
@@ -242,6 +280,7 @@ function getWs(key: string): WorkspaceState {
       activeAgent: null,
       sessions: [],
       activeSessionId: null,
+      activeTargetKind: null,
       dbActiveTab: null,
       activePaneKey: null,
       refreshSeq: 0,
@@ -612,8 +651,9 @@ function syncWorkspaceCacheToSession(
 ): void {
   const ws = getWs(workspaceKey)
   const cached = sessionId ? cacheBySession.get(sessionId) ?? null : null
+  const btwRunning = Boolean(sessionId && getActivePendingBtw(sessionId))
   ws.cache = cached
-  ws.status = liveState === 'working' ? 'working' : cached ? 'ready' : 'idle'
+  ws.status = liveState === 'working' && !btwRunning ? 'working' : cached ? 'ready' : 'idle'
   ws.errorKind = null
 }
 
@@ -701,6 +741,7 @@ function applySelection(key: string, selection: Awaited<ReturnType<typeof pickAc
 
   ws.sessions = sessionItems
   ws.activeSessionId = nextId
+  ws.activeTargetKind = picked?.kind === 'chat' || picked?.kind === 'terminal' ? picked.kind : null
 }
 
 async function getDshSessionModelsCached(
@@ -922,7 +963,7 @@ function snapshotFor(key: string | null): PanelSnapshot {
   const status = ws.status ?? (ws.cache?.suggestions.length ? 'ready' : 'idle')
   return {
     status,
-    targetKind: ws.cache?.target.kind ?? null,
+    targetKind: ws.cache?.target.kind ?? ws.activeTargetKind,
     model: config.model,
     suggestions: ws.cache?.suggestions ?? [],
     selectedIndex: ws.cache ? ws.cache.index % Math.max(1, ws.cache.suggestions.length) : 0,
@@ -1283,10 +1324,11 @@ async function readConversationContext(
       '--limit',
       String(READ_ENTRY_LIMIT)
     ])
-    const messages = (resp.result?.entries ?? []).filter(
+    const rawMessages = (resp.result?.entries ?? []).filter(
       (e): e is { kind: string; role: string; text: string } =>
         e.kind === 'message' && typeof e.text === 'string' && e.text.trim().length > 0
     )
+    const messages = filterMainConversationMessages(rawMessages)
     if (messages.length === 0) return null
     const latest = messages[messages.length - 1]
     if (latest.role !== 'assistant') return null
@@ -1544,6 +1586,7 @@ async function refreshActiveWorkspace(
   const ws = getWs(key)
   if (seq !== ws.refreshSeq || ws.quasiCompacting || ws.activeSessionId !== (picked?.orcaSessionId ?? null)) return false
   if (picked?.state === 'working') {
+    if (picked.orcaSessionId && getActivePendingBtw(picked.orcaSessionId)) return false
     ws.status = 'working'
     ws.errorKind = null
     broadcastState(orca, '')
@@ -1568,6 +1611,7 @@ async function dispatchText(
   const ws = getWs(key)
   invalidateAgentListCache(key)
   emptyDedupeByTarget.delete(targetCacheKey(target))
+  if (target.orcaSessionId) pendingBtwBySession.delete(target.orcaSessionId)
   if (target.kind === 'chat') {
     await execOrcaJson(['agent', 'send', `orca_session_id:${target.orcaSessionId}`, text])
     if (ws.activeSessionId !== target.orcaSessionId) return '已发送'
@@ -1594,6 +1638,59 @@ async function dispatchText(
   ws.notice = ''
   if (key === focusedWorkspaceId) broadcastState(orca)
   return '已填入终端草稿'
+}
+
+async function dispatchBtwText(
+  orca: OrcaWorkerApi,
+  key: string,
+  live: { target: Target; item: AgentListItem },
+  rawText: string
+): Promise<{ ok: boolean; message: string }> {
+  if (live.target.kind !== 'chat') {
+    return { ok: false, message: '支线（/btw）仅支持聊天会话' }
+  }
+  const btwText = formatBtwPrompt(rawText)
+  if (!btwText) {
+    return { ok: false, message: '请输入要追问的内容' }
+  }
+  const sessionId = live.target.orcaSessionId
+  const existingBtw = Boolean(getActivePendingBtw(sessionId))
+  const shouldGuard = live.item.state !== 'working' || existingBtw
+  const guard = shouldGuard ? beginPendingBtw(sessionId) : null
+  const ws = getWs(key)
+  try {
+    invalidateAgentListCache(key)
+    const sendResp = await execOrcaJson<{
+      ok?: boolean
+      error?: string | { message?: string }
+      result?: { status?: string; message?: string }
+    }>(['agent', 'send', `orca_session_id:${sessionId}`, btwText], 15000)
+    if (sendResp?.ok === false || sendResp?.result?.status === 'refused') {
+      const errMsg =
+        sendResp?.result?.message ||
+        (typeof sendResp?.error === 'string' ? sendResp.error : sendResp?.error?.message) ||
+        '当前会话拒绝接收支线（/btw）'
+      if (guard) rollbackPendingBtw(sessionId, guard.entry)
+      return { ok: false, message: errMsg }
+    }
+    const queued = sendResp?.result?.status === 'queued' || live.item.state === 'working'
+    if (guard && sendResp?.result?.status === 'queued' && !guard.hadExisting) {
+      rollbackPendingBtw(sessionId, guard.entry)
+      if (guard.entry.seenWorking && ws.activeSessionId === sessionId) {
+        ws.cache = null
+        cacheBySession.delete(sessionId)
+        ws.status = 'working'
+        ws.errorKind = null
+        ws.notice = ''
+        if (key === focusedWorkspaceId) broadcastState(orca)
+      }
+    }
+    return { ok: true, message: queued ? '已加入支线队列（/btw）' : '已发送支线（/btw）' }
+  } catch (err) {
+    if (guard) rollbackPendingBtw(sessionId, guard.entry)
+    const detail = sanitizeLine(err instanceof Error ? err.message : String(err), 80)
+    return { ok: false, message: `支线发送失败: ${detail}` }
+  }
 }
 
 type OrcaWaitResponse = {
@@ -1892,6 +1989,8 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
       if (!ws) continue
       ws.refreshSeq++
       cancelWorkspaceWork(key)
+      if (ws.activeSessionId) pendingBtwBySession.delete(ws.activeSessionId)
+      for (const session of ws.sessions) pendingBtwBySession.delete(session.orcaSessionId)
       workspaces.delete(key)
       if (focusedWorkspaceId === key) {
         focusedWorkspaceId = null
@@ -1912,13 +2011,23 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
     const key = matchesFocus ? focused : payload.workspaceId ?? payload.workspaceListId
     if (!key) return
     const chatId = payload.paneKey.match(CHAT_SESSION_RE)?.[1]
+    const btwGuard = chatId ? getActivePendingBtw(chatId) : null
     const ws = matchesFocus ? getWs(key) : workspaces.get(key)
     if (!ws || ws.quasiCompacting) return
     const active = chatId ? chatId === ws.activeSessionId : payload.paneKey === ws.activePaneKey
     const known = agentListCache.get(key)?.agents.find(a => a.paneKey === payload.paneKey)
     if (active || !chatId || known?.state !== payload.state) invalidateAgentListCache(key)
     if (!active) {
-      if (payload.state === 'working' && chatId) cacheBySession.delete(chatId)
+      if (payload.state === 'working' && chatId) {
+        if (btwGuard) {
+          btwGuard.seenWorking = true
+          btwGuard.startedAt = Date.now()
+        } else {
+          cacheBySession.delete(chatId)
+        }
+      } else if (payload.state !== 'working' && chatId && btwGuard) {
+        rollbackPendingBtw(chatId, btwGuard)
+      }
       if (matchesFocus && !ws.activeSessionId) {
         void refreshWorkspaceStatus(orca, { targetKey: key, changed: true }).then(current => {
           if (current?.picked?.paneKey === payload.paneKey && payload.state !== 'working') {
@@ -1927,6 +2036,15 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
         })
       }
       return
+    }
+
+    if (chatId && btwGuard) {
+      if (payload.state === 'working') {
+        btwGuard.seenWorking = true
+        btwGuard.startedAt = Date.now()
+        return
+      }
+      rollbackPendingBtw(chatId, btwGuard)
     }
 
     ws.refreshSeq++
@@ -1942,7 +2060,7 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
       return
     }
     if (!matchesFocus) {
-      ws.status = 'idle'
+      ws.status = ws.cache?.suggestions.length ? 'ready' : 'idle'
       return
     }
     ws.pendingTimer = setTimeout(() => {
@@ -2058,6 +2176,17 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
     const live = await resolveWriteTarget(orca, key, session, readStringField(input, 'expectedThreadId'))
     if (!live) return { ok: false, message: TARGET_CHANGED }
     const ws = getWs(key)
+    if (live.target.kind === 'chat' && isBtwPrompt(rawText) && formatBtwPrompt(rawText)) {
+      const res = await dispatchBtwText(orca, key, live, rawText)
+      if (res.ok && readBoolField(input, 'unpin')) {
+        const nextPins = ws.pinned.filter((item) => item !== rawText)
+        if (nextPins.length !== ws.pinned.length) {
+          ws.pinned = nextPins
+          broadcastState(orca)
+        }
+      }
+      return res
+    }
     const message = await dispatchText(orca, key, live.target, rawText)
     if (readBoolField(input, 'unpin')) {
       const nextPins = ws.pinned.filter((item) => item !== rawText)
@@ -2067,6 +2196,18 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
       }
     }
     return { ok: true, message }
+  })
+
+  orca.panels.handle('suggest.sendBtw', async (input) => {
+    const rawText = readStringField(input, 'text')
+    if (!formatBtwPrompt(rawText)) return { ok: false, message: '请输入要追问的内容' }
+    const key = readStringField(input, 'expectedWorkspaceKey')
+    const session = readStringField(input, 'expectedSessionId')
+    const threadId = readStringField(input, 'expectedThreadId')
+    if (workspaces.get(key)?.quasiCompacting) return { ok: false, message: HANDOFF_BUSY }
+    const live = await resolveWriteTarget(orca, key, session, threadId)
+    if (!live) return { ok: false, message: TARGET_CHANGED }
+    return dispatchBtwText(orca, key, live, rawText)
   })
 
   orca.panels.handle('suggest.listHelperModels', async (input) => {
@@ -2739,6 +2880,7 @@ export function deactivate(): void {
   }
   workspaces.clear()
   cacheBySession.clear()
+  pendingBtwBySession.clear()
   emptyDedupeByTarget.clear()
   terminalIdByPane.clear()
   dshModelBySession.clear()

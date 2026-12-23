@@ -41,10 +41,11 @@ import {
   type TestConnectionResult,
   type WorkspaceGitStatus,
   type WorkspaceSessionItem,
+  createEmptySnapshot,
+  formatBtwPrompt,
   formatShortHelperModel,
   getContextHealth,
-  isRemoteWritePrompt,
-  createEmptySnapshot
+  isRemoteWritePrompt
 } from './shared'
 
 type ToastState = { text: string; tone: 'accent' | 'warning' }
@@ -488,6 +489,21 @@ function handleSend(s: PanelSnapshot, text: string, clearDraft = false, unpin = 
     })) as { ok?: boolean; message?: string }
     if (res?.ok && clearDraft) set(draft, '')
     if (res?.message) flashFeedback(res.message)
+  })
+}
+
+function handleSendBtw(s: PanelSnapshot, text: string, clearDraft = false): Promise<void> {
+  clearConfirm()
+  clearHelperConfirm()
+  if (!formatBtwPrompt(text)) return Promise.resolve()
+  const trimmed = text.trim()
+  return withBusy('支线发送失败', async () => {
+    const res = (await plugin.request('suggest.sendBtw', {
+      ...expectedTarget(s),
+      text: trimmed
+    })) as { ok?: boolean; message?: string }
+    if (res?.ok && clearDraft) set(draft, '')
+    if (res?.message) flashFeedback(res.message, res.ok === false ? 'warning' : 'accent')
   })
 }
 
@@ -1743,15 +1759,18 @@ function PredictionSection(props: {
                     >
                       {s.targetKind === 'terminal' ? '填入草稿' : '发送'}
                     </Button>
-                    <Button
-                      size="xs"
-                      variant="outline"
-                      icon="edit"
-                      disabled={isBusy}
-                      onPress={() => set(draft, text)}
-                    >
-                      编辑
-                    </Button>
+                    {s.targetKind !== 'terminal' ? (
+                      <Button
+                        size="xs"
+                        icon="branch"
+                        variant="outline"
+                        disabled={isBusy || s.quasiCompacting || !formatBtwPrompt(text)}
+                        tooltip={`支线追问（/btw，不污染主会话上下文）：${text}`}
+                        onPress={() => void handleSendBtw(s, text)}
+                      >
+                        支线
+                      </Button>
+                    ) : null}
                     <Button
                       size="xs"
                       icon={isHelperConfirming ? 'warning' : 'zap'}
@@ -1779,6 +1798,14 @@ function PredictionSection(props: {
                     </Button>
                   </Row>
                   <Row gap="xs" align="center">
+                    <IconButton
+                      icon="edit"
+                      label="填入草稿编辑"
+                      size="xs"
+                      variant="ghost"
+                      disabled={isBusy}
+                      onPress={() => set(draft, text)}
+                    />
                     <IconButton
                       icon="star"
                       label={pinnedSet.has(text) ? '取消钉住' : '钉住到备选夹'}
@@ -1857,7 +1884,7 @@ function PredictionSection(props: {
           labelHidden
           rows={2}
           value={draftValue}
-          placeholder={`点卡片「编辑」可在这里改两字再发（${modKey}+Enter 发送）`}
+          placeholder={`点卡片 ✎ 改两字再发，或点「支线」发 /btw（${modKey}+Enter 发送）`}
           onChange={(v) => set(draft, v)}
           onSubmit={(v) => void handleSend(s, v, true)}
         />
@@ -1870,15 +1897,29 @@ function PredictionSection(props: {
           >
             {toastState.text || `${modKey}+Enter 发送 · 点右上角⚙换模型`}
           </Text>
-          <Button
-            size="xs"
-            variant="outline"
-            icon="play"
-            disabled={isBusy || !draftValue.trim()}
-            onPress={() => void handleSend(s, draftValue, true)}
-          >
-            发送草稿
-          </Button>
+          <Box direction="row" gap="xs" align="center" shrink={false}>
+            {s.targetKind !== 'terminal' ? (
+              <Button
+                size="xs"
+                icon="branch"
+                variant="outline"
+                disabled={isBusy || s.quasiCompacting || !formatBtwPrompt(draftValue)}
+                tooltip="以支线追问发送（/btw，不污染主会话上下文）"
+                onPress={() => void handleSendBtw(s, draftValue, true)}
+              >
+                支线
+              </Button>
+            ) : null}
+            <Button
+              size="xs"
+              variant="outline"
+              icon="play"
+              disabled={isBusy || !draftValue.trim()}
+              onPress={() => void handleSend(s, draftValue, true)}
+            >
+              发送草稿
+            </Button>
+          </Box>
         </Box>
       </Stack>
     </Stack>

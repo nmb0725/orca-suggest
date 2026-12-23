@@ -145,6 +145,41 @@ export function isRemoteWritePrompt(prompt: string): boolean {
   return /\b(?:push|force|reset|rebase|tag|deploy|publish)\b|推送|强推|发版|发布/i.test(prompt)
 }
 
+export function isBtwPrompt(raw: string): boolean {
+  return /^\/btw(?:\s|$)/i.test(raw.trim())
+}
+
+export function formatBtwPrompt(raw: string): string {
+  const trimmed = raw.trim()
+  if (!trimmed) return ''
+  if (isBtwPrompt(trimmed)) {
+    const body = trimmed.replace(/^\/btw\b\s*/i, '').trim()
+    return body ? `/btw ${body}` : ''
+  }
+  return `/btw ${trimmed}`
+}
+
+export function filterMainConversationMessages<T extends { role: string; text: string }>(
+  messages: readonly T[]
+): T[] {
+  const main: T[] = []
+  let skippingBtw = false
+  for (const msg of messages) {
+    if (msg.role === 'user') {
+      if (isBtwPrompt(msg.text)) {
+        skippingBtw = true
+        continue
+      }
+      skippingBtw = false
+      main.push(msg)
+      continue
+    }
+    if (skippingBtw) continue
+    main.push(msg)
+  }
+  return main
+}
+
 export type HelperRoute =
   | { kind: 'default'; agent: ''; model: '' }
   | { kind: 'agent'; agent: string; model: string }
