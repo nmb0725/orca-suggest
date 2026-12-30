@@ -16,7 +16,8 @@ import {
   estimateInput,
   requestUsage,
   toFiniteNumber,
-  toNonNegInt
+  toNonNegInt,
+  toPosInt
 } from './shared'
 
 const execFileAsync = promisify(execFile)
@@ -431,7 +432,10 @@ function formatCompactModelLabel(rawModel: string): string {
  * Deduplicate AGY per-role context snapshots that collapse to the same compact model label.
  * Prefers the active (`isCurrent`) entry, otherwise the higher window usage, without summing.
  */
-export function mergeContextModels(rawModels: unknown[]): ContextModelItem[] {
+export function mergeContextModels(
+  rawModels: unknown[],
+  currentMaxTokensFallback = 0
+): ContextModelItem[] {
   const merged = new Map<string, ContextModelItem & { isCurrent: boolean }>()
 
   for (const raw of rawModels) {
@@ -440,7 +444,9 @@ export function mergeContextModels(rawModels: unknown[]): ContextModelItem[] {
     const mUsed = toNonNegInt(m.usedTokens) ?? 0
     if (mUsed <= 0) continue
 
-    const mMax = toNonNegInt(m.maxTokens) ?? 0
+    const mMax =
+      toPosInt(m.maxTokens) ??
+      (m.isCurrent === true && currentMaxTokensFallback > 0 ? currentMaxTokensFallback : 0)
     const mPctRaw = toFiniteNumber(m.usedPercent)
     const mPct =
       mPctRaw !== null
@@ -526,6 +532,85 @@ function agyInputSources(rawCats: unknown[], input: number) {
 }
 
 /**
+ * Convert an AGY parser `contextWindow` payload into `ConversationContextUsage`.
+ * Falls back to `reportedMaxTokens` when `maxTokens` is omitted on a transient overflow.
+ */
+export function buildAgyContextUsage(raw: unknown): ConversationContextUsage | null {
+  if (!raw || typeof raw !== 'object') return null
+  const data = raw as {
+    modelName?: unknown
+    latestResponseModel?: unknown
+    contextWindow?: {
+      inputTokens?: unknown
+      cacheReadTokens?: unknown
+      outputTokens?: unknown
+      compactedPending?: boolean
+      source?: string
+      usedTokens?: unknown
+      maxTokens?: unknown
+      reportedMaxTokens?: unknown
+      usedPercent?: unknown
+      categories?: unknown
+      models?: unknown
+      compactions?: unknown
+    }
+    telemetry?: {
+      lastTtftMs?: unknown
+      avgTtftMs?: unknown
+      turnCount?: unknown
+      toolCount?: unknown
+    }
+  }
+  const cw = data.contextWindow
+  if (!cw || typeof cw !== 'object') return null
+
+  const usedTokens = toNonNegInt(cw.usedTokens) ?? 0
+  const maxTokens = toPosInt(cw.maxTokens) ?? toPosInt(cw.reportedMaxTokens) ?? 0
+  const rawPercent = toFiniteNumber(cw.usedPercent)
+  const usedPercent =
+    rawPercent !== null
+      ? Math.round(rawPercent * 10) / 10
+      : maxTokens > 0
+        ? Math.round((usedTokens / maxTokens) * 1000) / 10
+        : null
+  // telemetry is session-wide. Only a matching generation describes this input.
+  const input = toNonNegInt(cw.inputTokens)
+  const cached = toNonNegInt(cw.cacheReadTokens)
+  const current = !cw.compactedPending && (!cw.source || cw.source === 'provider-usage') &&
+    input !== null && input + (cached ?? 0) === usedTokens && usedTokens > 0
+  const tel = data.telemetry
+
+  const models: ContextModelItem[] = Array.isArray(cw.models)
+    ? mergeContextModels(cw.models, maxTokens)
+    : []
+
+  const modelRaw =
+    (typeof data.modelName === 'string' && data.modelName.trim()) ||
+    (typeof data.latestResponseModel === 'string' && data.latestResponseModel.trim()) ||
+    'Antigravity'
+
+  return {
+    available: true,
+    source: 'antigravity',
+    modelLabel: formatCompactModelLabel(modelRaw),
+    usedTokens,
+    maxTokens,
+    usedPercent,
+    freeTokens: maxTokens > 0 ? Math.max(0, maxTokens - usedTokens) : null,
+    ...requestUsage(usedTokens, current ? cached : null, current ? toNonNegInt(cw.outputTokens) : null),
+    lastTtftMs: toNonNegInt(tel?.lastTtftMs) ?? toNonNegInt(tel?.avgTtftMs),
+    turnCount: toNonNegInt(tel?.turnCount) ?? 0,
+    toolCount: toNonNegInt(tel?.toolCount) ?? 0,
+    compactions: toNonNegInt(cw.compactions) ?? 0,
+    models,
+    estimatedInput: Array.isArray(cw.categories)
+      ? agyInputSources(cw.categories, usedTokens)
+      : [],
+    unavailableReason: ''
+  }
+}
+
+/**
  * Read conversation context occupancy for AGY, DSH, Codex, or Orca session fallback.
  */
 export async function readConversationContextUsage(
@@ -554,76 +639,9 @@ export async function readConversationContextUsage(
         if (cached) return { usage: cached.usage }
 
         try {
-          const raw = (await parseAgySessionInProcess(latest.convId, appDataDir)) as {
-            modelName?: unknown
-            latestResponseModel?: unknown
-            contextWindow?: {
-              inputTokens?: unknown
-              cacheReadTokens?: unknown
-              outputTokens?: unknown
-              compactedPending?: boolean
-              source?: string
-              usedTokens?: unknown
-              maxTokens?: unknown
-              usedPercent?: unknown
-              categories?: unknown
-              models?: unknown
-              compactions?: unknown
-            }
-            telemetry?: {
-              lastTtftMs?: unknown
-              avgTtftMs?: unknown
-              turnCount?: unknown
-              toolCount?: unknown
-            }
-          } | null
-
-          const cw = raw?.contextWindow
-          if (cw) {
-            const usedTokens = toNonNegInt(cw.usedTokens) ?? 0
-            const maxTokens = toNonNegInt(cw.maxTokens) ?? 0
-            const rawPercent = toFiniteNumber(cw.usedPercent)
-            const usedPercent =
-              rawPercent !== null
-                ? Math.round(rawPercent * 10) / 10
-                : maxTokens > 0
-                  ? Math.round((usedTokens / maxTokens) * 1000) / 10
-                  : null
-            // telemetry is session-wide. Only a matching generation describes this input.
-            const input = toNonNegInt(cw.inputTokens)
-            const cached = toNonNegInt(cw.cacheReadTokens)
-            const current = !cw.compactedPending && (!cw.source || cw.source === 'provider-usage') &&
-              input !== null && input + (cached ?? 0) === usedTokens && usedTokens > 0
-            const tel = raw?.telemetry
-
-            const models: ContextModelItem[] = Array.isArray(cw.models)
-              ? mergeContextModels(cw.models)
-              : []
-
-            const modelRaw =
-              (typeof raw?.modelName === 'string' && raw.modelName.trim()) ||
-              (typeof raw?.latestResponseModel === 'string' && raw.latestResponseModel.trim()) ||
-              'Antigravity'
-
-            const usage: ConversationContextUsage = {
-              available: true,
-              source: 'antigravity',
-              modelLabel: formatCompactModelLabel(modelRaw),
-              usedTokens,
-              maxTokens,
-              usedPercent,
-              freeTokens: maxTokens > 0 ? Math.max(0, maxTokens - usedTokens) : null,
-              ...requestUsage(usedTokens, current ? cached : null, current ? toNonNegInt(cw.outputTokens) : null),
-              lastTtftMs: toNonNegInt(tel?.lastTtftMs) ?? toNonNegInt(tel?.avgTtftMs),
-              turnCount: toNonNegInt(tel?.turnCount) ?? 0,
-              toolCount: toNonNegInt(tel?.toolCount) ?? 0,
-              compactions: toNonNegInt(cw.compactions) ?? 0,
-              models,
-              estimatedInput: Array.isArray(cw.categories)
-                ? agyInputSources(cw.categories, usedTokens)
-                : [],
-              unavailableReason: ''
-            }
+          const raw = await parseAgySessionInProcess(latest.convId, appDataDir)
+          const usage = buildAgyContextUsage(raw)
+          if (usage) {
             setCachedSession(appDataDir, { stamp: latest.stamp, usage })
             return { usage }
           }

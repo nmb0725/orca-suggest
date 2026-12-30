@@ -641,10 +641,16 @@ export function getContextHealth(
     }
     return { label: '健康', tone: 'success', strong: false }
   }
-  if ((pct !== null && pct >= 80) || ctx.usedTokens >= 400_000) {
+  if (pct !== null) {
+    if (pct >= 80) return { label: '即将压缩', tone: 'danger', strong: true }
+    if (pct >= 50) return { label: '建议压缩', tone: 'warning', strong: true }
+    if (pct >= 30) return { label: '偏高', tone: 'warning', strong: false }
+    return { label: '健康', tone: 'success', strong: false }
+  }
+  if (ctx.usedTokens >= 400_000) {
     return { label: '即将压缩', tone: 'danger', strong: true }
   }
-  if ((pct !== null && pct >= 50) || ctx.usedTokens >= 250_000) {
+  if (ctx.usedTokens >= 250_000) {
     return { label: '建议压缩', tone: 'warning', strong: true }
   }
   if (ctx.usedTokens >= 150_000) {
