@@ -2,9 +2,30 @@
   "manifestVersion": 2,
   "id": "local-suggest",
   "name": "Local Suggest",
-  "version": "0.2.13",
+  "version": "0.2.14",
   "license": "MIT",
   "description": "Predict your next prompt in a right-sidebar panel using a local OpenAI-compatible model.",
+  "cover": {
+    "path": "docs/cover.png",
+    "alt": "Local Suggest 插件界面：右侧面板用本地模型预测下一句回复，并显示会话上下文健康仪表盘"
+  },
+  "screenshots": [
+    {
+      "path": "docs/screenshots/listing-panel.png",
+      "alt": "预测面板：按当前会话上下文预测 3 条回复，并提供上下文健康卡片与备选夹",
+      "caption": "预测面板与上下文健康"
+    },
+    {
+      "path": "docs/screenshots/listing-quick-prompts.png",
+      "alt": "常用指令内嵌管理与轻量会话模型选择",
+      "caption": "常用指令与轻量会话模型"
+    },
+    {
+      "path": "docs/screenshots/listing-model-settings.png",
+      "alt": "面板内嵌模型设置、连接测试与模型下拉选择",
+      "caption": "内嵌模型设置与连接自检"
+    }
+  ],
   "engines": {
     "orca": ">=1.4.300"
   },
