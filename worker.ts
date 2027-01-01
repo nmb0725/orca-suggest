@@ -789,6 +789,18 @@ async function getDshSessionModelsCached(
   return result
 }
 
+function matchesAgentHelperModel(
+  actual: DshModelRef | null | undefined,
+  configured: string
+): boolean {
+  const want = configured.trim().toLowerCase()
+  if (!want || !actual?.model) return false
+  const full = (actual.provider ? `${actual.provider}/${actual.model}` : actual.model)
+    .trim()
+    .toLowerCase()
+  return full === want
+}
+
 async function resolveHelperTargetInfo(
   ws: WorkspaceState,
   agents: AgentListItem[],
@@ -813,9 +825,7 @@ async function resolveHelperTargetInfo(
     )
     .sort((a, b) => (b.updatedAt ?? 0) - (a.updatedAt ?? 0))
 
-  const modelsMap = await getDshSessionModelsCached(
-    chats.filter((a) => (a.agent ?? '').trim().toLowerCase() === 'dsh')
-  )
+  const modelsMap = await getDshSessionModelsCached(chats)
   const sessions: HelperTargetSessionItem[] = chats.map((a) => {
     const id = a.orcaSessionId!
     const modelRef = modelsMap.get(id) ?? null
@@ -866,7 +876,8 @@ async function resolveHelperTargetInfo(
     }
   }
 
-  // Only DSH exposes a verifiable session model. Reuse our own launch for other agents.
+  // Match DSH by model spec; for other agents, reuse our own launch (unless its
+  // recorded model diverged) or an inactive chat whose recorded model matches.
   const matching = chats.filter((a) => {
     const agent = (a.agent ?? '').trim().toLowerCase()
     if (route.kind === 'default') return a.orcaSessionId === ws.autoHelperSessionId
@@ -874,7 +885,14 @@ async function resolveHelperTargetInfo(
     if (route.kind === 'dsh') {
       return matchesDshHelperModel(modelsMap.get(a.orcaSessionId!), route.model)
     }
-    return a.orcaSessionId === ws.autoHelperSessionId
+    const actualModel = modelsMap.get(a.orcaSessionId!)
+    if (a.orcaSessionId === ws.autoHelperSessionId) {
+      return !route.model || !actualModel || matchesAgentHelperModel(actualModel, route.model)
+    }
+    if (route.model && a.orcaSessionId !== ws.activeSessionId) {
+      return matchesAgentHelperModel(actualModel, route.model)
+    }
+    return false
   })
   if (matching.length === 0) {
     const recentlyLaunched =
@@ -939,6 +957,15 @@ async function resolveHelperTargetInfo(
   }
 }
 
+function normalizeChatSessionId(raw: unknown): string | null {
+  if (typeof raw !== 'string') return null
+  let clean = raw.trim().replace(/^orca_session_id:/i, '').trim()
+  if (/^structured-agent-session-/i.test(clean)) {
+    clean = clean.slice('structured-agent-session-'.length).split(':')[0].trim()
+  }
+  return clean || null
+}
+
 function extractLaunchedSessionId(resp: unknown): string | null {
   if (!resp || typeof resp !== 'object') return null
   const result = (resp as { result?: Record<string, unknown> }).result
@@ -946,16 +973,15 @@ function extractLaunchedSessionId(resp: unknown): string | null {
   const outcome = result.outcome as Record<string, unknown> | undefined
   const launch = result.launch as Record<string, unknown> | undefined
   const launchOutcome = launch?.outcome as Record<string, unknown> | undefined
-  const candidates = [
-    outcome?.handle,
-    launchOutcome?.handle,
+  const candidates: unknown[] = [
+    outcome?.kind === 'terminal' ? null : outcome?.handle,
+    launchOutcome?.kind === 'terminal' ? null : launchOutcome?.handle,
     result.orcaSessionId,
     result.sessionId,
     launch?.orcaSessionId
   ]
   for (const cand of candidates) {
-    if (typeof cand !== 'string') continue
-    const clean = cand.trim().replace(/^orca_session_id:/i, '').trim()
+    const clean = normalizeChatSessionId(cand)
     if (clean) return clean
   }
   return null
@@ -2041,12 +2067,22 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
       } else if (payload.state !== 'working' && chatId && btwGuard) {
         rollbackPendingBtw(chatId, btwGuard)
       }
+      const isHelperChat = Boolean(
+        chatId && (
+          chatId === ws.helperTarget?.resolvedSessionId ||
+          chatId === ws.autoHelperSessionId ||
+          chatId === ws.pinnedHelperSessionId
+        )
+      )
       if (matchesFocus && !ws.activeSessionId) {
         void refreshWorkspaceStatus(orca, { targetKey: key, changed: true }).then(current => {
           if (current?.picked?.paneKey === payload.paneKey && payload.state !== 'working') {
             void refreshActiveWorkspace(orca, false, current, true)
           }
         })
+      } else if (matchesFocus && isHelperChat) {
+        if (payload.state !== 'working') ws.gitReadAt = 0
+        void refreshWorkspaceStatus(orca, { targetKey: key, changed: true })
       }
       return
     }

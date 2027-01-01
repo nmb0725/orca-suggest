@@ -281,18 +281,43 @@ test('worker handles helper catalogs, @default, routing and non-DSH session reus
   }
   let installedReply: unknown = { ok: true, result: { agents: [] } }
   let listReply: unknown = { ok: true, result: { agents: [] } }
-  const launchReply = () => {
+  let launchReply: () => unknown = () => {
     launchSeq++
+    if (launchSeq === 1) {
+      return {
+        ok: true,
+        result: {
+          launch: {
+            outcome: {
+              kind: 'structured',
+              handle: `structured-agent-session-launched-${launchSeq}`
+            }
+          }
+        }
+      }
+    }
+    if (launchSeq === 2) {
+      return {
+        ok: true,
+        result: {
+          outcome: {
+            kind: 'structured',
+            handle: `structured-agent-session-launched-${launchSeq}:pane-1`
+          }
+        }
+      }
+    }
     return { ok: true, result: { orcaSessionId: `launched-${launchSeq}` } }
   }
   let sendReply: unknown = { ok: true, result: { status: 'sent' } }
-  const chat = (orcaSessionId: string, agent: string, updatedAt = 1) => ({
+  const chat = (orcaSessionId: string, agent: string, updatedAt = 1, state = 'done') => ({
     kind: 'chat',
     agent,
     orcaSessionId,
     hostId: 'local',
+    paneKey: `structured-agent-session-${orcaSessionId}:pane`,
     title: orcaSessionId,
-    state: 'done',
+    state,
     updatedAt
   })
   const original = childProcess.execFile
@@ -350,6 +375,8 @@ test('worker handles helper catalogs, @default, routing and non-DSH session reus
     }
   })
   const run = await mountWorker(worker, { host })
+  const prevUserDataDir = process.env.ORCA_USER_DATA_DIR
+  const dataDir = mkdtempSync(join(tmpdir(), 'orca-suggest-db-'))
   try {
     const list = (expectedWorkspaceKey: string) =>
       run.request('suggest.listHelperModels', { expectedWorkspaceKey }) as Promise<{ message: string; models: { value: string }[] }>
@@ -529,11 +556,98 @@ test('worker handles helper catalogs, @default, routing and non-DSH session reus
     assert.equal(launches.length, 5)
     onInstalled = undefined
 
+    // A terminal fallback handle must be ignored by chat session ID extraction.
+    const defaultLaunchReply = launchReply
+    launchReply = () => {
+      launchSeq++
+      return { ok: true, result: { outcome: { kind: 'terminal', handle: 'term-99' } } }
+    }
+    assert.ok((await saveModel('@codex/term-check')).ok)
+    listReply = { ok: true, result: { agents: [] } }
+    assert.ok((await sendHelper('local')).ok)
+    const afterTerm = await run.request('suggest.get') as {
+      helperTarget?: { resolvedSessionId?: string | null }
+    }
+    assert.equal(afterTerm.helperTarget?.resolvedSessionId, null)
+    launchReply = defaultLaunchReply
+
+    // DB-backed non-DSH model reuse (@pi/omlx/qw38) skips active chat and matches exact model.
+    const sqliteMod = await import('node:sqlite' as string) as {
+      DatabaseSync: new (path: string) => {
+        exec(sql: string): void
+        prepare(sql: string): { run(...args: string[]): void }
+        close(): void
+      }
+    }
+    const piMatchId = '11111111-1111-4111-8111-111111111111'
+    const piOtherId = '22222222-2222-4222-8222-222222222222'
+    const activeAgyId = '33333333-3333-4333-8333-333333333333'
+    const db = new sqliteMod.DatabaseSync(join(dataDir, 'agent-session-domain.db'))
+    try {
+      db.exec('CREATE TABLE agent_session_records (session_id TEXT PRIMARY KEY, record_json TEXT)')
+      const insert = db.prepare('INSERT INTO agent_session_records (session_id, record_json) VALUES (?, ?)')
+      insert.run(piMatchId, JSON.stringify({ provider: 'pi', options: { model: 'omlx/qw38' } }))
+      insert.run(piOtherId, JSON.stringify({ provider: 'pi', options: { model: 'omlx/other' } }))
+      insert.run(activeAgyId, JSON.stringify({ provider: 'antigravity', options: { model: 'gemini-pro-orchestrator-neon' } }))
+    } finally {
+      db.close()
+    }
+    process.env.ORCA_USER_DATA_DIR = dataDir
+    listReply = {
+      ok: true,
+      result: {
+        agents: [
+          chat(activeAgyId, 'antigravity', 300),
+          chat(piMatchId, 'pi', 200),
+          chat(piOtherId, 'pi', 250)
+        ]
+      }
+    }
+    const launchesBeforePi = launches.length
+    const sendsBeforePi = sends.length
+    assert.ok((await saveModel('@pi/omlx/qw38')).ok)
+    await run.request('suggest.refreshWorkspace')
+    assert.ok((await sendHelper('local')).ok)
+    assert.equal(launches.length, launchesBeforePi)
+    assert.equal(sends.length, sendsBeforePi + 1)
+    assert.equal(sends[sends.length - 1][2], `orca_session_id:${piMatchId}`)
+
+    // Background helper agent.status.changed refreshes helperTarget.resolvedState to done.
+    const workingSnap = await run.request('suggest.get') as {
+      helperTarget?: { resolvedSessionId?: string | null; resolvedState?: string | null }
+    }
+    assert.equal(workingSnap.helperTarget?.resolvedSessionId, piMatchId)
+    assert.equal(workingSnap.helperTarget?.resolvedState, 'working')
+    await run.emit('agent.status.changed', {
+      workspaceId: 'local',
+      paneKey: `structured-agent-session-${piMatchId}:pane`,
+      state: 'done',
+      receivedAt: Date.now()
+    })
+    await new Promise((resolve) => setTimeout(resolve, 50))
+    const doneSnap = await run.request('suggest.get') as {
+      helperTarget?: { resolvedSessionId?: string | null; resolvedState?: string | null }
+    }
+    assert.equal(doneSnap.helperTarget?.resolvedSessionId, piMatchId)
+    assert.equal(doneSnap.helperTarget?.resolvedState, 'done')
+
+    // Active-chat protection: never hijack an active matching pi chat.
+    listReply = { ok: true, result: { agents: [chat(piMatchId, 'pi', 400)] } }
+    await run.request('suggest.refreshWorkspace')
+    assert.ok((await saveModel('@codex/reset-helper')).ok)
+    assert.ok((await saveModel('@pi/omlx/qw38')).ok)
+    const launchesBeforeActiveGuard = launches.length
+    assert.ok((await sendHelper('local')).ok)
+    assert.equal(launches.length, launchesBeforeActiveGuard + 1)
+
     // A late catalog reply cannot replace the current workspace.
     onQuery = () => run.emit('workspace.changed', { context: null })
     assert.match((await list('local')).message, /工作区已切换/)
   } finally {
+    if (prevUserDataDir === undefined) delete process.env.ORCA_USER_DATA_DIR
+    else process.env.ORCA_USER_DATA_DIR = prevUserDataDir
     await run.deactivate()
     rmSync(botDir, { recursive: true, force: true })
+    rmSync(dataDir, { recursive: true, force: true })
   }
 })
