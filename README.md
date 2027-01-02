@@ -28,9 +28,9 @@ Open ⚙ in Quick Prompts to choose a DSH model available in the current workspa
 
 ### 面板内嵌模型设置与连接自检 / Inline model settings & connection test
 
-不必离开面板去改设置:点「下一步预测」右上角 ⚙ 展开内嵌表单,直接修改接口地址 / 模型名 / API Key,一键**测试连接**并点选服务端可用模型;当预测失败时,面板会显示「设置模型」引导按钮,保存后立即自动重试。
+不必离开面板去改设置:点「下一步预测」右上角 ⚙ 展开内嵌表单,直接修改接口地址 / 模型名 / 思考深度 / API Key,一键**测试连接**并点选服务端可用模型;当预测失败时,面板会显示「设置模型」引导按钮,保存后立即自动重试。
 
-Never leave the panel to reconfigure: press ⚙ beside "Next prediction" to open an inline form for Base URL / model / API key, run a one-click **connection test**, and pick any model the server offers. When a prediction fails, a "Set up model" button appears right in the panel — save and it retries immediately.
+Never leave the panel to reconfigure: press ⚙ beside "Next prediction" to open an inline form for Base URL / model / thinking effort / API key, run a one-click **connection test**, and pick any model the server offers. When a prediction fails, a "Set up model" button appears right in the panel — save and it retries immediately.
 
 ![面板内嵌模型设置](docs/screenshots/model-settings.png)
 
@@ -109,6 +109,7 @@ Every prediction supports **send / `/btw` side question / helper / edit-as-draft
 | --- | --- | --- |
 | `baseUrl` | OpenAI 兼容接口地址 / OpenAI-compatible endpoint | `http://127.0.0.1:8000/v1` |
 | `model` | 预测用模型 ID / Model ID used for predictions | `qw38` |
+| `thinkingEffort` | 预测思考深度 / Thinking effort for predictions (`off` / `default` / `low` / `medium` / `high`)。开启后自动放宽上下文、输出上限与超时 / Non-`off` modes widen context, token budget, and timeout | `off` |
 | `apiKey` | 可选;留空自动读取本机 `OMLX_API_KEY`,免鉴权服务(如 Ollama)留空即可 / Optional; falls back to local `OMLX_API_KEY`; leave empty for auth-free servers (e.g. Ollama) | 空 empty |
 | `quickPrompts` | 快捷指令,用 `\|` 或换行分隔(也可直接在面板内管理) / Quick prompts, separated by `\|` or newlines (also editable in-panel) | `继续\|先给方案别改代码\|跑测试验证\|总结本次改动` |
 | `helperQuickPrompts` | 轻量会话指令,用 `\|` 或换行分隔;留空隐藏轻量分组(也可在面板内管理) / Helper quick prompts, separated by `\|` or newlines; empty hides the helper group (also editable in-panel) | `检查改动并 commit\|推送当前分支 (push)` |

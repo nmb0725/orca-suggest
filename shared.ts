@@ -2,11 +2,116 @@ export type WorkspaceStatus = 'idle' | 'working' | 'loading' | 'ready' | 'error'
 
 export type PredictionErrorKind = 'connection' | 'model' | 'other' | null
 
+export type PredictionThinkingEffort = 'off' | 'default' | 'low' | 'medium' | 'high'
+
+export const DEFAULT_THINKING_EFFORT: PredictionThinkingEffort = 'off'
+
+export const THINKING_EFFORT_OPTIONS: readonly {
+  value: PredictionThinkingEffort
+  label: string
+}[] = [
+  { value: 'off', label: '关闭 (极速)' },
+  { value: 'default', label: '服务端默认 (不传参数)' },
+  { value: 'low', label: '低 (轻度推理)' },
+  { value: 'medium', label: '中 (深度推理)' },
+  { value: 'high', label: '高 (最深推理)' }
+]
+
+const THINKING_EFFORT_SHORT_LABELS: Record<PredictionThinkingEffort, string> = {
+  off: '',
+  default: '默认',
+  low: '低',
+  medium: '中',
+  high: '高'
+}
+
+export type PredictionProfile = {
+  effort: PredictionThinkingEffort
+  deep: boolean
+  maxTokens: number
+  timeoutMs: number
+  temperature: number
+  readEntryLimit: number
+  maxContextMessages: number
+  earlierHead: number
+  earlierTail: number
+  latestHead: number
+  latestTail: number
+  terminalLines: number
+  terminalChars: number
+}
+
+const THINKING_EFFORT_SET = new Set<string>(THINKING_EFFORT_OPTIONS.map((item) => item.value))
+
+export function normalizeThinkingEffort(raw: unknown): PredictionThinkingEffort {
+  if (typeof raw !== 'string') return DEFAULT_THINKING_EFFORT
+  const norm = raw.trim().toLowerCase()
+  return THINKING_EFFORT_SET.has(norm) ? (norm as PredictionThinkingEffort) : DEFAULT_THINKING_EFFORT
+}
+
+export function formatThinkingEffortShort(effort: PredictionThinkingEffort): string {
+  return THINKING_EFFORT_SHORT_LABELS[effort] ?? ''
+}
+
+const DEEP_MEDIUM_CONTEXT = {
+  deep: true,
+  temperature: 0.55,
+  readEntryLimit: 80,
+  maxContextMessages: 6,
+  earlierHead: 380,
+  earlierTail: 420,
+  latestHead: 1400,
+  latestTail: 2200,
+  terminalLines: 120,
+  terminalChars: 3200
+}
+
+const PREDICTION_PROFILES: Record<PredictionThinkingEffort, PredictionProfile> = {
+  off: {
+    effort: 'off',
+    deep: false,
+    maxTokens: 300,
+    timeoutMs: 8000,
+    temperature: 0.25,
+    readEntryLimit: 40,
+    maxContextMessages: 4,
+    earlierHead: 160,
+    earlierTail: 190,
+    latestHead: 650,
+    latestTail: 950,
+    terminalLines: 80,
+    terminalChars: 1600
+  },
+  default: { effort: 'default', maxTokens: 2560, timeoutMs: 40000, ...DEEP_MEDIUM_CONTEXT },
+  low: { effort: 'low', maxTokens: 1536, timeoutMs: 25000, ...DEEP_MEDIUM_CONTEXT },
+  medium: { effort: 'medium', maxTokens: 3072, timeoutMs: 45000, ...DEEP_MEDIUM_CONTEXT },
+  high: {
+    effort: 'high',
+    deep: true,
+    maxTokens: 6144,
+    timeoutMs: 65000,
+    temperature: 0.55,
+    readEntryLimit: 80,
+    maxContextMessages: 8,
+    earlierHead: 450,
+    earlierTail: 550,
+    latestHead: 2000,
+    latestTail: 3000,
+    terminalLines: 160,
+    terminalChars: 4400
+  }
+}
+
+export function getPredictionProfile(effort: PredictionThinkingEffort): PredictionProfile {
+  return PREDICTION_PROFILES[effort] ?? PREDICTION_PROFILES.off
+}
+
 export type ModelSettingsInfo = {
   baseUrl: string
   model: string
   apiKey: string
   hasFallbackApiKey: boolean
+  thinkingEffort: PredictionThinkingEffort
 }
 
 export type TestConnectionResult = {
@@ -131,6 +236,7 @@ export type PanelSnapshot = {
   activeSessionId: string | null
   modKey?: 'Cmd' | 'Ctrl'
   baseUrl?: string
+  thinkingEffort?: PredictionThinkingEffort
   errorKind?: PredictionErrorKind
 }
 
@@ -325,7 +431,8 @@ export function createEmptySnapshot(
     quasiCompacting: false,
     handoffDraft: null,
     sessions: [],
-    activeSessionId: null
+    activeSessionId: null,
+    thinkingEffort: DEFAULT_THINKING_EFFORT
   }
 }
 
@@ -415,8 +522,9 @@ function stripBalancedWrapper(line: string): string {
  */
 export function parseSuggestionsFromContent(raw: string): string[] {
   const stripped = raw
-    .replace(/<think>[\s\S]*?<\/think>/gi, '')
-    .replace(/<think>[\s\S]*$/gi, '')
+    .replace(/<(think|thinking|thought)\b[^>]*>[\s\S]*?<\/\1>/gi, '')
+    .replace(/^[\s\S]*<\/(?:think|thinking|thought)>/i, '')
+    .replace(/<(?:think|thinking|thought)\b[^>]*>[\s\S]*$/gi, '')
     .trim()
   if (!stripped) return []
 
@@ -715,11 +823,14 @@ export function computeStatusBarView(snap: PanelSnapshot): StatusBarView {
     }
   }
 
-  let tooltip = `Local Suggest 预测面板（${snap.model}${pctSuffix}）— 点击打开`
+  const effortShort = snap.thinkingEffort ? formatThinkingEffortShort(snap.thinkingEffort) : ''
+  const modelLabel = effortShort ? `${snap.model} · ${effortShort}` : snap.model
+
+  let tooltip = `Local Suggest 预测面板（${modelLabel}${pctSuffix}）— 点击打开`
   if (snap.status === 'ready' && snap.suggestions.length > 0) {
-    tooltip = `已有 ${snap.suggestions.length} 条下句建议（${snap.model}${pctSuffix}）— 点击打开预测面板`
+    tooltip = `已有 ${snap.suggestions.length} 条下句建议（${modelLabel}${pctSuffix}）— 点击打开预测面板`
   } else if (snap.status === 'loading') {
-    tooltip = `正在用 ${snap.model} 生成下句建议…${pct !== null ? `（上下文 ${pct}%）` : ''} — 点击打开预测面板`
+    tooltip = `正在用 ${modelLabel} 生成下句建议…${pct !== null ? `（上下文 ${pct}%）` : ''} — 点击打开预测面板`
   } else if (snap.status === 'working') {
     tooltip = `AI 正在回复，结束后自动预测${pctSuffix} — 点击打开预测面板`
   }

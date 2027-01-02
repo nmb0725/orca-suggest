@@ -35,12 +35,15 @@ import {
   HELPER_MODEL_MAX_LENGTH,
   DEFAULT_MODEL,
   DEFAULT_QUICK_PROMPTS,
+  DEFAULT_THINKING_EFFORT,
   type HelperTargetInfo,
   type HelperTargetSessionItem,
   type ModelSettingsInfo,
   type PanelSnapshot,
   type PredictionErrorKind,
+  type PredictionProfile,
   type PredictionStats,
+  type PredictionThinkingEffort,
   type TestConnectionResult,
   type WorkspaceGitStatus,
   type WorkspaceSessionItem,
@@ -52,11 +55,13 @@ import {
   formatBtwPrompt,
   formatNetworkError,
   formatShortHelperModel,
+  getPredictionProfile,
   helperRoute,
   isBtwPrompt,
   isHelperAgentName,
   isSupportedHelperModel,
   normalizeHttpBaseUrl,
+  normalizeThinkingEffort,
   parseSuggestionsFromContent,
   sanitizeLine,
   toNonNegInt
@@ -66,9 +71,6 @@ const execFileAsync = promisify(execFile)
 
 const DEBOUNCE_MS = 350
 const RETRY_EMPTY_CTX_MS = 1200
-const REQUEST_TIMEOUT_MS = 8000
-const READ_ENTRY_LIMIT = 40
-const MAX_CONTEXT_MESSAGES = 4
 const MAX_PINNED_ITEMS = 8
 const GIT_STATUS_TTL_MS = 3000
 const AUTO_HELPER_SESSION_GRACE_MS = 10000
@@ -153,6 +155,7 @@ type PluginConfig = {
   model: string
   apiKey: string
   configuredApiKey: string
+  thinkingEffort: PredictionThinkingEffort
   quickPrompts: string[]
   helperQuickPrompts: string[]
   helperModel: string
@@ -211,6 +214,7 @@ const config: PluginConfig = {
   model: DEFAULT_MODEL,
   apiKey: resolveApiKey(''),
   configuredApiKey: '',
+  thinkingEffort: DEFAULT_THINKING_EFFORT,
   quickPrompts: [...DEFAULT_QUICK_PROMPTS],
   helperQuickPrompts: [...DEFAULT_HELPER_QUICK_PROMPTS],
   helperModel: DEFAULT_HELPER_MODEL
@@ -218,7 +222,7 @@ const config: PluginConfig = {
 
 const workspaces = new Map<string, WorkspaceState>()
 const cacheBySession = new Map<string, CachedEntry>()
-const emptyDedupeByTarget = new Map<string, string>()
+const emptyDedupeByTarget = new Map<string, { dedupeKey: string; notice: string }>()
 const terminalIdByPane = new Map<string, string>()
 const dshModelBySession = new Map<string, DshModelRef>()
 const dshOptionsCache = new Map<string, DshModelRef | null>()
@@ -456,7 +460,13 @@ function applySettings(raw: Record<string, JsonValue> | null | undefined): void 
     typeof raw?.model === 'string' && raw.model.trim() ? raw.model.trim() : DEFAULT_MODEL
   const configuredKey = typeof raw?.apiKey === 'string' ? raw.apiKey.trim() : ''
   const apiKey = resolveApiKey(configuredKey)
-  if (config.baseUrl !== baseUrl || config.model !== model || config.apiKey !== apiKey) {
+  const thinkingEffort = normalizeThinkingEffort(raw?.thinkingEffort)
+  if (
+    config.baseUrl !== baseUrl ||
+    config.model !== model ||
+    config.apiKey !== apiKey ||
+    config.thinkingEffort !== thinkingEffort
+  ) {
     cacheBySession.clear()
     emptyDedupeByTarget.clear()
     for (const ws of workspaces.values()) {
@@ -477,6 +487,7 @@ function applySettings(raw: Record<string, JsonValue> | null | undefined): void 
   config.model = model
   config.configuredApiKey = configuredKey
   config.apiKey = apiKey
+  config.thinkingEffort = thinkingEffort
   config.quickPrompts = parseQuickPrompts(raw?.quickPrompts)
   config.helperQuickPrompts = parseHelperQuickPrompts(raw?.helperQuickPrompts)
   config.helperModel = helperModel
@@ -996,6 +1007,7 @@ function snapshotFor(key: string | null): PanelSnapshot {
       workspaceKey: key,
       modKey: MOD_KEY,
       baseUrl: config.baseUrl,
+      thinkingEffort: config.thinkingEffort,
       errorKind: null
     }
   }
@@ -1023,6 +1035,7 @@ function snapshotFor(key: string | null): PanelSnapshot {
     activeSessionId: ws.activeSessionId,
     modKey: MOD_KEY,
     baseUrl: config.baseUrl,
+    thinkingEffort: config.thinkingEffort,
     errorKind: ws.errorKind
   }
 }
@@ -1350,7 +1363,8 @@ async function resolveWriteTarget(
 
 async function readConversationContext(
   orca: OrcaWorkerApi,
-  target: Target
+  target: Target,
+  profile: PredictionProfile
 ): Promise<{
   promptText: string
   contextMessages: number | null
@@ -1361,7 +1375,7 @@ async function readConversationContext(
       'read',
       `orca_session_id:${target.orcaSessionId}`,
       '--limit',
-      String(READ_ENTRY_LIMIT)
+      String(profile.readEntryLimit)
     ])
     const rawMessages = (resp.result?.entries ?? []).filter(
       (e): e is { kind: string; role: string; text: string } =>
@@ -1372,13 +1386,15 @@ async function readConversationContext(
     const latest = messages[messages.length - 1]
     if (latest.role !== 'assistant') return null
 
-    const recent = messages.slice(-MAX_CONTEXT_MESSAGES)
+    const recent = messages.slice(-profile.maxContextMessages)
     const promptText = recent
       .map((m, idx) => {
         const label = m.role === 'user' ? '[用户]' : '[助手]'
         const trimmed = m.text.trim()
         const body =
-          idx === recent.length - 1 ? trimMiddle(trimmed, 650, 950) : trimMiddle(trimmed, 160, 190)
+          idx === recent.length - 1
+            ? trimMiddle(trimmed, profile.latestHead, profile.latestTail)
+            : trimMiddle(trimmed, profile.earlierHead, profile.earlierTail)
         return `${label} ${body}`
       })
       .join('\n\n')
@@ -1392,11 +1408,11 @@ async function readConversationContext(
   if (target.kind === 'terminal') {
     const { lines } = await orca.host.call('terminal.read', {
       terminalId: target.terminalId,
-      maxLines: 80
+      maxLines: profile.terminalLines
     })
     const plain = lines.join('\n').replace(ANSI_RE, '').trim()
     if (!plain) return null
-    const tail = plain.slice(-1600)
+    const tail = plain.slice(-profile.terminalChars)
     return {
       promptText: `[终端输出]\n${tail}`,
       contextMessages: null
@@ -1406,11 +1422,21 @@ async function readConversationContext(
   return null
 }
 
+const COMPACT_PREDICT_SYSTEM_PROMPT =
+  '你是用户本人，请根据近期对话预测用户最可能发的下3条简短中文回复。要求：每条6-35字，贴合口语指令；3条分别覆盖「顺势推进/确认」「追问或检查边界」「验证/换方向」，若助手给出选项则直接生成对应选择指令。严格只输出JSON：{"suggestions":["...","...","..."]}，不要任何解释文字。'
+
+const DEEP_PREDICT_SYSTEM_PROMPT =
+  '你是正在与资深 AI 工程师（如 Codex）协作的开发者本人。请先在内部充分推演近期对话中的技术细节、隐含假设与权衡，再预测用户最可能发出的下 3 条高质量中文指令。\n要求：\n1. 必须紧扣对话里具体的模块、机制、边界条件或方案分歧，严禁输出「继续」「检查一下边界」「跑个测试看看」这类泛泛套话。\n2. 每条 14-75 字，干练直接、像真实工程指令，不寒暄不解释。\n3. 3 条必须视角鲜明且互补：\n   - 第 1 条「带关键约束的推进/收敛」：若助手给出选项则直接给出明确选择并补上关键约束；否则给出附带具体边界或回退要求的下一步指令。\n   - 第 2 条「直击漏洞或隐含前提的深追问」：指出当前方案/实现中最容易踩坑的具体边界、竞态、兼容性、状态一致或性能隐患并追问。\n   - 第 3 条「更优替代路径或针对性验证」：提出更简洁/低耦合的替代思路，或要求针对具体高风险路径做定向验证。\n严格只输出 JSON：{"suggestions":["...","...","..."]}，不要任何额外说明文字。'
+
+const MODEL_NOT_FOUND_RE = /model.*not found|does not exist|no such model|unknown model/i
+
 async function fetchSuggestions(
   conversationText: string,
+  profile: PredictionProfile,
   signal: AbortSignal
 ): Promise<{
   suggestions: string[]
+  truncatedByThinking: boolean
   promptTokens: number | null
   completionTokens: number | null
   totalTokens: number | null
@@ -1419,34 +1445,80 @@ async function fetchSuggestions(
   const headers: Record<string, string> = { 'Content-Type': 'application/json' }
   if (config.apiKey) headers.Authorization = `Bearer ${config.apiKey}`
 
-  const startedAt = Date.now()
-  const resp = await fetch(`${config.baseUrl}/chat/completions`, {
-    method: 'POST',
-    headers,
-    signal: AbortSignal.any([signal, AbortSignal.timeout(REQUEST_TIMEOUT_MS)]),
-    body: JSON.stringify({
-      model: config.model,
-      temperature: 0.25,
-      max_tokens: 300,
-      chat_template_kwargs: { enable_thinking: false },
-      messages: [
-        {
-          role: 'system',
-          content:
-            '你是用户本人，请根据近期对话预测用户最可能发的下3条简短中文回复。要求：每条6-35字，贴合口语指令；3条分别覆盖「顺势推进/确认」「追问或检查边界」「验证/换方向」，若助手给出选项则直接生成对应选择指令。严格只输出JSON：{"suggestions":["...","...","..."]}，不要任何解释文字。'
-        },
-        {
-          role: 'user',
-          content: `${conversationText}\n\n请基于以上对话，直接输出 JSON：{"suggestions":["...","...","..."]}`
-        }
-      ]
-    })
-  })
+  const messages = [
+    {
+      role: 'system',
+      content: profile.deep ? DEEP_PREDICT_SYSTEM_PROMPT : COMPACT_PREDICT_SYSTEM_PROMPT
+    },
+    {
+      role: 'user',
+      content: `${conversationText}\n\n${profile.deep ? '请基于以上对话深度推演后，直接输出' : '请基于以上对话，直接输出'} JSON：{"suggestions":["...","...","..."]}`
+    }
+  ]
 
-  if (!resp.ok) throw new Error(`LLM HTTP ${resp.status}`)
+  const baseBody = {
+    model: config.model,
+    temperature: profile.temperature,
+    max_tokens: profile.maxTokens,
+    messages
+  }
+
+  const payloads: Record<string, unknown>[] =
+    profile.effort === 'off'
+      ? [{ ...baseBody, chat_template_kwargs: { enable_thinking: false } }]
+      : profile.effort === 'default'
+        ? [baseBody]
+        : [
+            {
+              ...baseBody,
+              reasoning_effort: profile.effort,
+              chat_template_kwargs: { enable_thinking: true }
+            },
+            { ...baseBody, reasoning_effort: profile.effort },
+            { ...baseBody, chat_template_kwargs: { enable_thinking: true } }
+          ]
+
+  const startedAt = Date.now()
+  const reqSignal = AbortSignal.any([signal, AbortSignal.timeout(profile.timeoutMs)])
+  let resp: Response | null = null
+
+  for (let i = 0; i < payloads.length; i++) {
+    resp = await fetch(`${config.baseUrl}/chat/completions`, {
+      method: 'POST',
+      headers,
+      signal: reqSignal,
+      body: JSON.stringify(payloads[i])
+    })
+
+    if (resp.ok) break
+
+    const canFallback =
+      (resp.status === 400 || resp.status === 422) &&
+      i + 1 < payloads.length &&
+      !reqSignal.aborted
+    if (!canFallback) {
+      throw new Error(`LLM HTTP ${resp.status}`)
+    }
+
+    const errText = typeof resp.text === 'function' ? await resp.text().catch(() => '') : ''
+    if (MODEL_NOT_FOUND_RE.test(errText)) {
+      throw new Error(`LLM HTTP ${resp.status}`)
+    }
+  }
+
+  if (!resp || !resp.ok) {
+    throw new Error(`LLM HTTP ${resp?.status ?? 500}`)
+  }
 
   const data = (await resp.json()) as {
-    choices?: Array<{ message?: { content?: string } }>
+    choices?: Array<{
+      finish_reason?: unknown
+      message?: {
+        content?: unknown
+        reasoning_content?: unknown
+        reasoning?: unknown
+      }
+    }>
     usage?: {
       prompt_tokens?: unknown
       completion_tokens?: unknown
@@ -1455,7 +1527,21 @@ async function fetchSuggestions(
       output_tokens?: unknown
     }
   }
-  const content = data.choices?.[0]?.message?.content ?? ''
+  const choice = data.choices?.[0]
+  const content = typeof choice?.message?.content === 'string' ? choice.message.content : ''
+  const reasoning =
+    (typeof choice?.message?.reasoning_content === 'string' && choice.message.reasoning_content) ||
+    (typeof choice?.message?.reasoning === 'string' && choice.message.reasoning) ||
+    ''
+  const finishReason =
+    typeof choice?.finish_reason === 'string' ? choice.finish_reason.trim().toLowerCase() : ''
+
+  const suggestions = parseSuggestionsFromContent(content)
+  const hasThinkingOutput =
+    Boolean(reasoning.trim()) || /<\/?(?:think|thinking|thought)\b/i.test(content)
+  const truncatedByThinking =
+    suggestions.length === 0 && finishReason === 'length' && (profile.deep || hasThinkingOutput)
+
   const promptTokens =
     toNonNegInt(data.usage?.prompt_tokens) ?? toNonNegInt(data.usage?.input_tokens)
   const completionTokens =
@@ -1465,7 +1551,8 @@ async function fetchSuggestions(
     (promptTokens !== null && completionTokens !== null ? promptTokens + completionTokens : null)
 
   return {
-    suggestions: parseSuggestionsFromContent(content),
+    suggestions,
+    truncatedByThinking,
     promptTokens,
     completionTokens,
     totalTokens,
@@ -1489,16 +1576,17 @@ async function runPrediction(
   else ws.reading?.ctrl.abort()
   const ctrl = new AbortController()
   const threadId = ws.contextUsage?.threadId
+  const profile = getPredictionProfile(config.thinkingEffort)
   ws.reading = { ctrl, seq: ws.refreshSeq }
 
   try {
     let ctx: Awaited<ReturnType<typeof readConversationContext>> = null
     try {
-      ctx = await readConversationContext(orca, target)
+      ctx = await readConversationContext(orca, target, profile)
       if (!ctx && allowRetry && !ctrl.signal.aborted) {
         await delay(RETRY_EMPTY_CTX_MS, undefined, { signal: ctrl.signal }).catch(() => {})
         if (!ctrl.signal.aborted) {
-          ctx = await readConversationContext(orca, target)
+          ctx = await readConversationContext(orca, target, profile)
         }
       }
     } catch (readErr) {
@@ -1522,7 +1610,7 @@ async function runPrediction(
     if (ws.activeSessionId !== target.orcaSessionId || ws.contextUsage?.threadId !== threadId) return false
     const tKey = targetCacheKey(target)
     const dedupeKey = createHash('sha256').update(JSON.stringify([
-      target, threadId, config.baseUrl, config.model, ctx.promptText
+      target, threadId, config.baseUrl, config.model, profile.effort, ctx.promptText
     ])).digest('hex')
     if (!bypassDedupe && ws.inFlight?.dedupeKey === dedupeKey) return false
     ws.inFlight?.ctrl.abort()
@@ -1533,10 +1621,11 @@ async function runPrediction(
       if (key === focusedWorkspaceId) broadcastState(orca, '')
       return false
     }
-    if (!bypassDedupe && emptyDedupeByTarget.get(tKey) === dedupeKey) {
+    const emptyEntry = emptyDedupeByTarget.get(tKey)
+    if (!bypassDedupe && emptyEntry?.dedupeKey === dedupeKey) {
       ws.status = ws.cache?.suggestions.length ? 'ready' : 'idle'
       ws.errorKind = null
-      if (key === focusedWorkspaceId) broadcastState(orca, '')
+      if (key === focusedWorkspaceId) broadcastState(orca, emptyEntry.notice)
       return false
     }
 
@@ -1547,15 +1636,18 @@ async function runPrediction(
     ws.notice = ''
     if (key === focusedWorkspaceId) broadcastState(orca)
 
-    const { suggestions, promptTokens, completionTokens, totalTokens, durationMs } =
-      await fetchSuggestions(ctx.promptText, ctrl.signal)
+    const { suggestions, truncatedByThinking, promptTokens, completionTokens, totalTokens, durationMs } =
+      await fetchSuggestions(ctx.promptText, profile, ctrl.signal)
     if (ctrl.signal.aborted || ws.activeSessionId !== target.orcaSessionId ||
         ws.contextUsage?.threadId !== threadId) return false
 
     if (suggestions.length === 0) {
-      orca.log('predict empty (silent)')
-      remember(emptyDedupeByTarget, tKey, dedupeKey)
-      if (ws.cache && ws.cache.dedupeKey !== dedupeKey) {
+      const emptyNotice = truncatedByThinking
+        ? '思考耗尽输出上限，可调低思考深度或点刷新重试'
+        : ''
+      orca.log(truncatedByThinking ? 'predict truncated by thinking' : 'predict empty (silent)')
+      remember(emptyDedupeByTarget, tKey, { dedupeKey, notice: emptyNotice })
+      if (ws.cache && (ws.cache.dedupeKey !== dedupeKey || truncatedByThinking)) {
         if (target.orcaSessionId && cacheBySession.get(target.orcaSessionId) === ws.cache) {
           cacheBySession.delete(target.orcaSessionId)
         }
@@ -1563,7 +1655,7 @@ async function runPrediction(
       }
       ws.status = ws.cache?.suggestions.length ? 'ready' : 'idle'
       ws.errorKind = null
-      ws.notice = ''
+      ws.notice = emptyNotice
       if (key === focusedWorkspaceId) broadcastState(orca)
       return false
     }
@@ -2625,7 +2717,8 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
       baseUrl: config.baseUrl,
       model: config.model,
       apiKey: config.configuredApiKey,
-      hasFallbackApiKey: Boolean(!config.configuredApiKey && config.apiKey)
+      hasFallbackApiKey: Boolean(!config.configuredApiKey && config.apiKey),
+      thinkingEffort: config.thinkingEffort
     }
   })
 
@@ -2713,6 +2806,10 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
       input && typeof input === 'object' && typeof (input as Record<string, unknown>).apiKey === 'string'
         ? ((input as Record<string, unknown>).apiKey as string).trim()
         : ''
+    const rawThinkingEffort =
+      input && typeof input === 'object' ? (input as Record<string, unknown>).thinkingEffort : undefined
+    const thinkingEffort =
+      rawThinkingEffort !== undefined ? normalizeThinkingEffort(rawThinkingEffort) : config.thinkingEffort
     const shouldRetry = !(
       input &&
       typeof input === 'object' &&
@@ -2723,6 +2820,7 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
       await orca.settings.set('baseUrl', norm.url)
       await orca.settings.set('model', model)
       await orca.settings.set('apiKey', apiKey)
+      await orca.settings.set('thinkingEffort', thinkingEffort)
     } catch (err) {
       return {
         ok: false,
@@ -2731,7 +2829,7 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
     }
 
     const latest = await orca.settings.get().catch(() => ({}))
-    applySettings({ ...latest, baseUrl: norm.url, model, apiKey })
+    applySettings({ ...latest, baseUrl: norm.url, model, apiKey, thinkingEffort })
 
     const key = await ensureFocusedWorkspace(orca)
     if (key) {

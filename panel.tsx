@@ -32,12 +32,15 @@ import {
   DEFAULT_HELPER_MODEL,
   DEFAULT_HELPER_QUICK_PROMPTS,
   DEFAULT_QUICK_PROMPTS,
+  DEFAULT_THINKING_EFFORT,
   HELPER_MODEL_MAX_LENGTH,
+  THINKING_EFFORT_OPTIONS,
   type HelperModelOption,
   type HelperTargetInfo,
   type ModelSettingsInfo,
   type PanelSnapshot,
   type PredictionStats,
+  type PredictionThinkingEffort,
   type TestConnectionResult,
   type WorkspaceGitStatus,
   type WorkspaceSessionItem,
@@ -45,9 +48,11 @@ import {
   createEmptySnapshot,
   formatBtwPrompt,
   formatShortHelperModel,
+  formatThinkingEffortShort,
   getContextHealth,
   isRemoteWritePrompt,
-  mergePinnedPrompts
+  mergePinnedPrompts,
+  normalizeThinkingEffort
 } from './shared'
 
 type ToastState = { text: string; tone: 'accent' | 'warning' }
@@ -70,6 +75,7 @@ type ModelSettingsState = {
   baseUrl: string
   model: string
   apiKey: string
+  thinkingEffort: PredictionThinkingEffort
   hasFallbackKey: boolean
   testing: boolean
   saving: boolean
@@ -102,6 +108,7 @@ const modelSettings = atom<ModelSettingsState>({
   baseUrl: DEFAULT_BASE_URL,
   model: '',
   apiKey: '',
+  thinkingEffort: DEFAULT_THINKING_EFFORT,
   hasFallbackKey: false,
   testing: false,
   saving: false,
@@ -347,6 +354,7 @@ async function loadSettingsIntoForm(fallbackSnap?: PanelSnapshot): Promise<void>
         baseUrl: res.baseUrl || DEFAULT_BASE_URL,
         model: res.model || '',
         apiKey: typeof res.apiKey === 'string' ? res.apiKey : '',
+        thinkingEffort: normalizeThinkingEffort(res.thinkingEffort),
         hasFallbackKey: Boolean(res.hasFallbackApiKey)
       })
       return
@@ -357,6 +365,9 @@ async function loadSettingsIntoForm(fallbackSnap?: PanelSnapshot): Promise<void>
   const fallback: Partial<ModelSettingsState> = {}
   if (fallbackSnap?.baseUrl) fallback.baseUrl = fallbackSnap.baseUrl
   if (fallbackSnap?.model) fallback.model = fallbackSnap.model
+  if (fallbackSnap?.thinkingEffort !== undefined) {
+    fallback.thinkingEffort = normalizeThinkingEffort(fallbackSnap.thinkingEffort)
+  }
   if (Object.keys(fallback).length > 0) patchModelSettings(fallback)
 }
 
@@ -409,6 +420,7 @@ async function handleSaveSettings(retry = true): Promise<void> {
       baseUrl: current.baseUrl,
       model: current.model,
       apiKey: current.apiKey,
+      thinkingEffort: current.thinkingEffort,
       retry
     })) as { ok?: boolean; message?: string; snapshot?: unknown }
     if (res?.ok) {
@@ -1673,6 +1685,18 @@ function ModelSettingsCard(): OrcaNode {
           </Row>
         </Stack>
       ) : null}
+      <Select
+        label="思考深度"
+        value={cfg.thinkingEffort}
+        options={THINKING_EFFORT_OPTIONS}
+        disabled={cfgBusy}
+        onChange={(v) => patchModelSettings({ thinkingEffort: normalizeThinkingEffort(v) })}
+      />
+      {cfg.thinkingEffort !== 'off' ? (
+        <Text muted size="xs">
+          已启用深度模式：自动放宽上下文、输出上限与超时，耗时与 token 消耗会增加。
+        </Text>
+      ) : null}
       <Input
         label="API Key (可选)"
         type="password"
@@ -1735,6 +1759,7 @@ function PredictionSection(props: {
     s.status === 'error' && (s.errorKind === 'connection' || s.errorKind === 'model')
   const statusTone =
     s.status === 'ready' ? 'accent' : s.status === 'error' ? 'warning' : 'neutral'
+  const effortShort = s.thinkingEffort ? formatThinkingEffortShort(s.thinkingEffort) : ''
   const badgeLabel =
     s.status === 'loading'
       ? '生成中'
@@ -1743,7 +1768,9 @@ function PredictionSection(props: {
         : s.status === 'error'
           ? '异常'
           : s.status === 'ready'
-            ? s.model
+            ? effortShort
+              ? `${s.model} · ${effortShort}`
+              : s.model
             : '空闲'
   const orderedSuggestions = s.suggestions.map((text, idx) => ({ text, idx })).reverse()
 
@@ -1783,7 +1810,11 @@ function PredictionSection(props: {
             <Row gap="xs" align="center">
               {s.status === 'loading' ? <Spinner label="生成预测中" labelHidden /> : null}
               <Text muted size="xs">
-                {s.status === 'working' ? 'AI 正在回复，结束后自动预测…' : '正在用本地模型预测下一句…'}
+                {s.status === 'working'
+                  ? 'AI 正在回复，结束后自动预测…'
+                  : s.thinkingEffort && s.thinkingEffort !== 'off'
+                    ? '正在深度思考并预测下一句…'
+                    : '正在用本地模型预测下一句…'}
               </Text>
             </Row>
           </Box>
