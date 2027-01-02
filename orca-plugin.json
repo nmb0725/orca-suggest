@@ -2,7 +2,7 @@
   "manifestVersion": 2,
   "id": "local-suggest",
   "name": "Local Suggest",
-  "version": "0.2.14",
+  "version": "0.2.15",
   "license": "MIT",
   "description": "Predict your next prompt in a right-sidebar panel using a local OpenAI-compatible model.",
   "cover": {
@@ -70,6 +70,14 @@
         "type": "string",
         "default": "qw38",
         "placeholder": "qw38"
+      },
+      {
+        "key": "thinkingEffort",
+        "title": "预测思考深度 (Thinking Effort)",
+        "description": "控制预测模型的推理深度：off（关闭，极速）、default（服务端默认不传参数）、low / medium / high（开启推理并同步放宽上下文、输出上限与超时）。",
+        "type": "string",
+        "default": "off",
+        "placeholder": "off / default / low / medium / high"
       },
       {
         "key": "apiKey",
